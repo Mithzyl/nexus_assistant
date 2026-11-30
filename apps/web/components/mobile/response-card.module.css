@@ -157,6 +157,13 @@
   line-height: 1.55;
 }
 
+.itineraryDateNote {
+  margin: 0;
+  color: var(--m-amber, #875124);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
 .itineraryTimeline {
   --itinerary-wash: color-mix(in srgb, var(--m-mist) 52%, var(--m-card));
   --itinerary-box: clamp(38px, 6vw, 48px);

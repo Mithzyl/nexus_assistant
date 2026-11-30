@@ -161,3 +161,45 @@ test("only recognized itineraries opt into new layout and trusted thumbnails", (
   assert.match(html, /\/api\/pa\/image-attachments\/example-id\/thumbnail/);
   assert.match(html, />08:30</);
 });
+
+/** The saved travel receipt has timestamps and place descriptions but no route-card type or categories. */
+test("saved travel receipt renders readable dates and exposes the recorded return year", () => {
+  const context = { cards: [{
+    kind: "result", status: "completed", title: "行程已写进日程（12.26–1.1）",
+    blocks: [{ type: "timeline", items: [
+      { title: "柳州 → 佛山西 D3753（08:56–11:55）", time: "2026-12-26T00:56:00Z", description: "柳州站" },
+      { title: "佛山禅城｜石湾陶艺与祖庙", time: "2026-12-27T01:00:00Z", description: "佛山市禅城区" },
+      { title: "海陵岛 → 阳江站 → 柳州（返程）", time: "2026-01-01T01:00:00Z", description: "阳江站" },
+    ] }],
+  }] };
+  const before = structuredClone(context);
+  const originalTimezone = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    const html = renderToStaticMarkup(createElement(ApiOperationCard, { context }));
+    assert.match(html, /aria-label="分段行程"/);
+    assert.match(html, /2026\/12\/26 周六/);
+    assert.match(html, /08:56/);
+    assert.match(html, /2026\/1\/1 周四/);
+    assert.match(html, /有日期早于前一站/);
+    assert.match(html, /阳江站/);
+    assert.doesNotMatch(html, /T01:00:00Z/);
+    assert.deepEqual(context, before);
+  } finally {
+    if (originalTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTimezone;
+  }
+});
+
+/** Ordinary business receipts remain in the standard layout, even with multiple timestamps. */
+test("ordinary meeting receipts stay outside the travel layout", () => {
+  const context = { cards: [{
+    kind: "result", status: "completed", title: "两场会议已保存",
+    blocks: [{ type: "timeline", items: [
+      { title: "设计评审", time: "2026-12-26T08:00:00+08:00" },
+      { title: "客户培训", time: "2026-12-27T09:30:00+08:00" },
+    ] }],
+  }] };
+  const html = renderToStaticMarkup(createElement(ApiOperationCard, { context }));
+  assert.doesNotMatch(html, /aria-label="分段行程"/);
+});

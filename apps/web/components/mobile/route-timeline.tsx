@@ -10,6 +10,30 @@ const LEADING_DATE = /^(?:\d{4}[-/.年]\s*)?\d{1,2}(?:[-/.]\d{1,2}|月\s*\d{1,2}
 const STAY_FIELD = /^(?:住宿(?:地点)?|留宿|过夜|落脚(?:地点)?|酒店)[：:]?$/u;
 const STAY_CLAUSE = /(^|[。；;，,\n])\s*(?:今晚)?(?:夜宿|留宿|住宿\s*[:：]|落脚\s*[:：]|宿(?!舍|醉|营))\s*[:：]?\s*([^。；;，,\n！？!?]{1,40})(?=$|[。；;，,\n！？!?])/gu;
 const TRAVEL_CATEGORY = /出发|返程|转场|游玩|景点|餐饮|交通|住宿/u;
+const TRAVEL_RECEIPT = /行程|旅程|旅行|旅游|出游/u;
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/u;
+const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+/** Convert a stored instant to the browser's date without interpreting free-form time text. */
+function savedTimestamp(value?: string) {
+  if (!value || !TIMESTAMP.test(value)) return undefined;
+  const instant = new Date(value);
+  return Number.isNaN(instant.getTime()) ? undefined : instant;
+}
+
+/** Compare local calendar days while preserving the saved sequence of stops. */
+function calendarDay(date: Date) {
+  return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+}
+
+/** Keep useful labels when an old receipt saved no category. */
+function travelLabel(title: string) {
+  if (/返程|回程/u.test(title)) return "返程";
+  if (/出发/u.test(title)) return "出发";
+  if (/转场|换乘/u.test(title)) return "转场";
+  if (/→|高铁|列车|航班/u.test(title)) return "交通";
+  return "";
+}
 
 /** Split a date badge from existing text without guessing dates or discarding a time of day. */
 function splitDate(text?: string) {
@@ -18,12 +42,18 @@ function splitDate(text?: string) {
   return { date, text: date ? value.slice(date.length).replace(/^[\s·｜|，,：:—–]+/u, "") : value };
 }
 
-/** Recognize saved itinerary cards from their dated travel nodes and leave other old timelines alone. */
+/** Recognize dated travel plans and saved execution receipts using fields already in history. */
 export function isLegacyRouteItinerary(card: EmbeddedCard) {
-  if (card.card_type || card.kind === "result") return false;
+  if (card.card_type || (card.kind === "result" && card.status !== "completed")) return false;
   return card.blocks.some((block) => {
-    if (block.type !== "timeline" || !block.items.some((item) => TRAVEL_CATEGORY.test(item.category ?? ""))) return false;
-    const dates = block.items.map((item) => splitDate(item.time).date ?? splitDate(item.title).date);
+    if (block.type !== "timeline") return false;
+    const hasTravelCategory = block.items.some((item) => TRAVEL_CATEGORY.test(item.category ?? ""));
+    const isTravelReceipt = card.kind === "result" && TRAVEL_RECEIPT.test(card.title);
+    if (!hasTravelCategory && !isTravelReceipt) return false;
+    const dates = block.items.map((item) => {
+      const instant = savedTimestamp(item.time);
+      return instant ? calendarDay(instant) : splitDate(item.time).date ?? splitDate(item.title).date;
+    });
     return new Set(dates.filter(Boolean)).size >= 2;
   });
 }
@@ -73,13 +103,20 @@ function RouteTransition({ text }: { text?: string }) {
 }
 
 /** Read a saved route node's existing fields and display travel cues in their own rows. */
-function RouteNode({ item }: { item: ResponseTimelineItem }) {
+function RouteNode({ item, timestamp, showYear }: {
+  item: ResponseTimelineItem; timestamp?: Date; showYear: boolean;
+}) {
   const title = splitDate(item.title);
   const subtitle = splitDate(item.subtitle);
   const time = splitDate(item.time);
-  const date = time.date ?? title.date ?? subtitle.date;
+  const date = timestamp
+    ? `${showYear ? timestamp.getFullYear() + "/" : ""}${timestamp.getMonth() + 1}/${timestamp.getDate()} ${WEEKDAYS[timestamp.getDay()]}`
+    : time.date ?? title.date ?? subtitle.date;
+  const timeText = timestamp
+    ? `${String(timestamp.getHours()).padStart(2, "0")}:${String(timestamp.getMinutes()).padStart(2, "0")}`
+    : time.text;
   const heading = title.text || item.title;
-  const categories = [...new Set((item.category ?? "").split(/[+＋/／、｜|]/u).map((value) => value.trim()).filter(Boolean))];
+  const categories = [...new Set((item.category ?? travelLabel(heading)).split(/[+＋/／、｜|]/u).map((value) => value.trim()).filter(Boolean))];
   const stays = new Set<string>();
   const details = [splitStay(subtitle.text, stays), splitStay(item.description ?? "", stays)].filter(Boolean);
   const otherFields = item.fields?.filter((field) => {
@@ -97,7 +134,7 @@ function RouteNode({ item }: { item: ResponseTimelineItem }) {
           data-tone={categoryStyle(category).tone}>{category}</span>)}
       </div> : null}
       <h4>{heading}</h4>
-      {time.text ? <p className={styles.itineraryTime}>{time.text}</p> : null}
+      {timeText && (!timestamp || !heading.includes(timeText)) ? <p className={styles.itineraryTime}>{timeText}</p> : null}
       {details.length > 0 ? <p className={styles.itineraryDescription}>{details.join(" ")}</p> : null}
       {stays.size > 0 ? <div className={styles.itineraryStays}>
         {[...stays].filter(Boolean).map((place) => <span key={place} className={styles.itineraryStay} data-tone="stay">
@@ -110,10 +147,18 @@ function RouteNode({ item }: { item: ResponseTimelineItem }) {
   </div>;
 }
 
-/** Present route nodes and unboxed transitions in their saved order. */
+/** Keep saved order and disclose a backward date without inferring a different year. */
 export function RouteTimeline({ items }: { items: ResponseTimelineItem[] }) {
-  return <ol className={styles.itineraryTimeline} aria-label="分段行程">{items.map((item, index) => <li key={index}>
-    {index > 0 ? <RouteTransition text={item.connector} /> : null}
-    <RouteNode item={item} />
-  </li>)}</ol>;
+  const timestamps = items.map((item) => savedTimestamp(item.time));
+  const dated = timestamps.filter((date): date is Date => date !== undefined);
+  const hasEarlierDay = dated.some((date, index) => index > 0 && calendarDay(date) < calendarDay(dated[index - 1]));
+  const showYear = hasEarlierDay || new Set(dated.map((date) => date.getFullYear())).size > 1;
+
+  return <>
+    {hasEarlierDay ? <p className={styles.itineraryDateNote}>有日期早于前一站，请核对行程日期。</p> : null}
+    <ol className={styles.itineraryTimeline} aria-label="分段行程">{items.map((item, index) => <li key={index}>
+      {index > 0 ? <RouteTransition text={item.connector} /> : null}
+      <RouteNode item={item} timestamp={timestamps[index]} showYear={showYear} />
+    </li>)}</ol>
+  </>;
 }
