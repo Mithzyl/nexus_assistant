@@ -44,7 +44,7 @@ async def test_next_action_workflow(harness, monkeypatch, tmp_path):
         {'weekday':3,'starts_local':'09:00','ends_local':'18:00','kind':'available'},
         {'weekday':3,'starts_local':'09:30','ends_local':'10:00','kind':'unavailable'}]}
     await send('PUT', '/availability', {**windows, 'expected_version':0})
-    meeting = await send('POST', '/schedules', {'title':'采购会议','idempotency_key':'recommendation-meeting',
+    meeting = await send('POST', '/schedules', {'title':'采购会议','reminder_offset_seconds':-600,'idempotency_key':'recommendation-meeting',
         'starts_at':'2030-01-02T09:50:00+08:00','ends_at':'2030-01-02T10:05:00+08:00'}, expect=201)
     sid, mid = meeting['schedule']['schedule_id'], meeting['matter']['matter_id']
     key = tmp_path / 'memory.key'
@@ -109,7 +109,10 @@ async def test_next_action_workflow(harness, monkeypatch, tmp_path):
     first = await send('POST', '/next-actions/query')
     assert len(h.fake.calls)==calls
     assert first['primary']['record_id']==tid and first['primary']['state']=='deadline_risk'
+    assert first['primary']['reminder_at'].startswith('2030-01-02T01:05')
     assert first['primary']['estimated_duration_minutes']==25
+    meeting_action = next(action for action in first['alternatives'] if action['record_id'] == sid)
+    assert meeting_action['reminder_at'].startswith('2030-01-02T01:40')
     command = {'recommendation_id':first['recommendation_id'],'expected_recommendation_version':first['version'],
                'kind':'todo','record_id':tid,'action':'snooze','until':'2030-01-02T09:15:00+08:00',
                'idempotency_key':'recommendation-snooze'}

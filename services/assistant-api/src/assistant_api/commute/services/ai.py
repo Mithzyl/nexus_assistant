@@ -61,6 +61,8 @@ def _prompt(plan: CommutePlan, check: CommuteCheck, snapshot: dict, weather: dic
         "timezone": plan.timezone,
         "target_arrival_at": ensure_aware(target).isoformat(),
         "transport_mode": plan.transport_mode,
+        "origin_city": plan.origin_city,
+        "destination_city": plan.destination_city,
         "buffer_minutes": plan.buffer_minutes,
         "rain_extra_buffer_minutes": plan.rain_extra_buffer_minutes,
         "route_snapshot": snapshot,
@@ -76,6 +78,7 @@ def _prompt(plan: CommutePlan, check: CommuteCheck, snapshot: dict, weather: dic
                 "additional_buffer_seconds": "model-recommended extra beyond the fixed buffer",
                 "extra_buffer_seconds": "base + additional, non-negative integer",
                 "recommended_departure_at": "UTC ISO8601",
+                "estimated_preparation_minutes": "Optional estimate of minutes from waking up to leaving; 1–240 or null. Use the supplied weather, origin and destination cities and transport mode. Do not count travel time or the route buffer and do not invent personal habits.",
                 "basis": ["short supplied fact"],
                 "missing_information": ["short missing fact"],
             },
@@ -93,10 +96,16 @@ def _prompt(plan: CommutePlan, check: CommuteCheck, snapshot: dict, weather: dic
     )
 
 
+def preparation_minutes(value: object) -> int | None:
+    """Use only whole model-estimated minutes from waking to leaving the house."""
+    return value if type(value) is int and 1 <= value <= 240 else None
+
+
 def _validate(
     result: dict, *, plan: CommutePlan, snapshot: dict, target: datetime,
     route_source: str = "client_snapshot",
 ) -> dict:
+    """Check route arithmetic and retain an optional, separate wake-to-door estimate."""
     duration = result.get("used_duration_seconds")
     source = result.get("duration_source")
     extra = result.get("extra_buffer_seconds")
@@ -151,6 +160,7 @@ def _validate(
     return {
         "status": "available",
         "analysis_version": 2,
+        "estimated_preparation_minutes": preparation_minutes(result.get("estimated_preparation_minutes")),
         "route_source": route_source,
         "used_duration_seconds": duration,
         "duration_source": source,

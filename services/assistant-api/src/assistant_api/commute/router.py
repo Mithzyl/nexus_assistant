@@ -555,6 +555,8 @@ async def update_commute_day(request: Request,plan_id:str,payload:CommuteDayChan
     description='service_date与idempotency_key都放JSON body，路径只填plan_id。先读取get_commute_day；仅upcoming调用。按通勤计划的起终点、交通方式和该日到达时间重测，保存日程与路线；目标日无日程时可直接生成，首日日程可缺省。已有同一天安排保持ID，重复键复用结果。必要地点缺失时返回422 commute_location_incomplete，指明无效字段及未写入。前晚22点可测算明天，明确日期；status=past时应询问用户或后台安静结束。',
     openapi_extra={'x-assistant':{'effect':'write','keywords':['明天通勤','前晚22点','更新通勤时间','获取通勤时间']}})
 async def refresh_commute_day(request: Request,plan_id:str,payload:CommuteDayRefresh,db:DatabaseSession,runtime:CommuteRuntimeDependency,settings:SettingsDependency,user:CurrentUser):
-    """Remeasure and save an effective future day without changing its requested arrival."""
+    """Remeasure the day; only an authenticated Agent execution may attach a model estimate."""
+    if payload.preparation_estimate and not request.scope.get("assistant_execution_run_id"):
+        raise ForbiddenError("commute_estimate_requires_assistant", "起床时间建议仅由助手估计。")
     from assistant_api.services.commute_day_commands import change_day
     return _commute_day_response(request, await change_day(db,runtime,settings,user,plan_id,payload.service_date,payload,refresh=True))

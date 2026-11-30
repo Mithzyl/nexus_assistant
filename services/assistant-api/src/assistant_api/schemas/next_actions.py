@@ -89,6 +89,8 @@ class NextAction(ActionTarget):
     destination: str | None = None
     route_status: Literal['available', 'unavailable'] | None = None
     due_at: UtcDateTime | None = None
+    reminder_at: UtcDateTime | None = None
+    ends_at: UtcDateTime | None = None
     window_end: UtcDateTime | None = None
     estimated_duration_minutes: int | None = None
     actions: list[Literal['view', 'complete', 'reschedule', 'snooze', 'dismiss']]

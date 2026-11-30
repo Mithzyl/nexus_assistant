@@ -47,7 +47,17 @@ async def read_day(db, runtime, user, plan_id, service_date):
         timeline_card = timeline_content(
             "当天怎么走", route=route, date_label=service_date.isoformat(),
         )
-    return {'timeline_card': timeline_card, 'plan_id':plan_id,'matter_id':plan.matter_id,'version':matter.version if matter else None,
+    # Only disclose weather from this plan revision and overlapping service date.
+    recorded = (instance.notification_snapshot_json or {}) if instance else {}
+    forecast = recorded.get("weather") or {}
+    from assistant_api.commute.services.notification_content import instant
+    fresh_until = instant(forecast.get("valid_until"))
+    weather_hint = forecast.get("hint") if (recorded.get("plan_revision") == plan.revision
+        and recorded.get("service_date") == service_date.isoformat() and fresh_until
+        and fresh_until >= max(matters._as_utc(runtime.now()), target)) else None
+    context = {"origin": plan.origin_label, "destination": plan.destination_label,
+               "transport_mode": plan.transport_mode, "weather_hint": weather_hint}
+    return {'preparation_context': context, 'timeline_card': timeline_card, 'plan_id':plan_id,'matter_id':plan.matter_id,'version':matter.version if matter else None,
             'revision':plan.revision,'service_date':service_date,'timezone':plan.timezone,
             'status':status,'target_arrival_at':target,'arrival_local_time':clock,
             'schedule':matters._serialize_schedule(schedule) if schedule else None,'route':route}
@@ -58,7 +68,7 @@ async def change_day(db, runtime, settings, user, plan_id, service_date, request
     """Remeasure and atomically save the same day, or replay its original completed command."""
     from assistant_api.services import commute_lifecycle
     signature={'plan_id':plan_id,'service_date':str(service_date),'refresh':refresh,
-               'request':request.model_dump(mode='json',exclude={'service_date'})}
+               'request':request.model_dump(mode='json',exclude={'service_date'}, exclude_none=True)}
     existing=await db.scalar(select(MatterDraft).where(MatterDraft.user_id==user.user_id,MatterDraft.origin_key==request.idempotency_key))
     if existing:
         if (existing.payload_json or {}).get('analysis',{}).get('day_request')!=signature:
@@ -77,12 +87,19 @@ async def change_day(db, runtime, settings, user, plan_id, service_date, request
         raise ConflictError('arrival_passed','这个到达时间已过，请指定日期和时间。')
     if not refresh and (state['revision']!=request.expected_plan_revision or state['version']!=request.expected_matter_version):
         raise ConflictError('commute_version_changed','安排已更新，请重新读取。')
+    preparation = getattr(request, "preparation_estimate", None)
+    if preparation and preparation.plan_revision != state["revision"]:
+        raise ConflictError("commute_version_changed", "通勤计划已经修改，请先重新查看。")
     parsed={'matter_id':state['matter_id'],'todos':[],'commute_update':{
         'plan_id':plan_id,'service_date':str(service_date),'arrival_local_time':arrival,'set_override':not refresh}}
     draft=await commute_lifecycle.revision_draft(db,runtime,settings,user,None,parsed,
         f'{service_date}通勤'+('更新' if refresh else '到达时间修改'),origin_key=request.idempotency_key,allow_create=True,
         weather_buffer_seconds=int((notification_weather or {}).get("extra_buffer_seconds", 0)))
-    draft.payload_json={**draft.payload_json,'analysis':{'day_request':signature}}
+    payload = draft.payload_json
+    if preparation:
+        payload = {**payload, "commute_revision": {**payload["commute_revision"],
+                   "estimated_preparation_minutes": preparation.minutes}}
+    draft.payload_json={**payload,'analysis':{'day_request':signature}}
     await db.commit()
     result=await matters.confirm_draft(db,runtime,settings,user,draft.draft_id,
         ConfirmRequest(expected_version=draft.version),request.idempotency_key,
@@ -153,7 +170,8 @@ async def apply_day_revision(db, user, payload, schedule, *, runtime, check=None
     await db.flush()
     from assistant_api.commute.services.staged_notifications import save_snapshot
     await save_snapshot(db, runtime.settings, plan, instance, schedule, revision["route"],
-                        weather=weather, check=check, now=now)
+                        weather=weather, check=check, now=now,
+                        estimated_preparation_minutes=revision.get("estimated_preparation_minutes"))
 
 
 async def remeasure_next_day(db, runtime, settings, user, plan):

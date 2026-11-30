@@ -38,6 +38,7 @@ class OperationDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["call", "answer", "clarify", "ask_user", "search"]
     call: OperationCall | None = None
+    new_independent_matter: Literal[True] | None = Field(default=None, description="用户明确要另起一件独立事项时使用。")
     answer: str | None = Field(default=None, max_length=6000)
     question: str | None = Field(default=None, max_length=2000)
     search_query: str | None = Field(default=None, max_length=300)
@@ -54,6 +55,8 @@ class OperationDecision(BaseModel):
         if (self.decision == 'search' and self.search_query is None) or (self.decision != 'search' and not required[self.decision]):
             field = {'call': 'call', 'answer': 'answer', 'clarify': 'question', 'ask_user': 'question', 'search': 'search_query'}[self.decision]
             raise ValueError(f"decision={self.decision} 必须提供非空 {field}。")
+        if self.decision != "call" and self.new_independent_matter:
+            raise ValueError("仅业务调用可以指定另起事项")
         if self.decision != "call" and self.call is not None:
             raise ValueError("非调用决策不能附带调用")
         if self.decision not in {'answer','ask_user','clarify'} and self.cards:
@@ -388,6 +391,22 @@ def _same_result_value(left, right) -> bool:
     return False
 
 
+def referenced_receipt(binding, latest, results):
+    """Resolve one saved result inside this run, using an explicit receipt ID or a legacy step."""
+    if 'receipt_id' in binding:
+        if 'step' in binding or not isinstance(binding['receipt_id'], str):
+            raise ValueError('请使用一个实际回执编号或步骤编号。')
+        for step, saved in (results or {}).items():
+            if (saved.get('receipt_id') or f'step-{step}') == binding['receipt_id']:
+                return saved
+        raise ValueError('没有找到本次运行的这个回执编号。')
+    if 'step' in binding:
+        if type(binding['step']) is not int or str(binding['step']) not in (results or {}):
+            raise ValueError('没有找到对应步骤的执行结果。')
+        return results[str(binding['step'])]
+    return latest
+
+
 def resolve_result_references(value, receipt: dict | None, depth: int = 0, results: dict | None = None):
     """Resolve AI-authored references to the last successful response before schema validation.
 
@@ -401,11 +420,9 @@ def resolve_result_references(value, receipt: dict | None, depth: int = 0, resul
         return [resolve_result_references(item, receipt, depth + 1, results) for item in value]
     if not isinstance(value, dict):
         return value
-    if '$result' in value and 'step' in value:
-        if not isinstance(value['step'], int) or not results or str(value['step']) not in results:
-            raise ValueError('没有找到对应步骤的执行结果。')
-        receipt = results[str(value['step'])]
-        value = {k: v for k, v in value.items() if k != 'step'}
+    if '$result' in value:
+        receipt = referenced_receipt(value, receipt, results)
+        value = {key: field for key, field in value.items() if key not in {'step', 'receipt_id'}}
     if '$result' not in value:
         return {k: resolve_result_references(v, receipt, depth + 1, results) for k, v in value.items()}
     if set(value) - {'$result', 'where', 'field', 'overrides', 'pick', 'as'} or not receipt or receipt.get('status') != 'succeeded':

@@ -575,16 +575,16 @@ async def update_matter(
 
 @router.post("/matters/{matter_id}/archive", response_model=schemas.MatterRead,
     summary='归档事项并按要求停止后续安排',
-    description='需要当前expected_version。默认cancel_future_schedules=true会取消可取消的未来日程；保留日程应明确传false。cancel_reminders默认false，只有用户要求不用提醒才传true。不要将过期日程自动解释为已完成。',
+    description='需要当前expected_version。默认cancel_future_schedules=true会取消可取消的未来日程；保留日程应明确传false。cancel_reminders默认false，只有用户要求不用提醒才传true。complete_open_todos默认false；明确收尾时可一并完成未完成的待办。不要将过期日程自动解释为已完成。',
     openapi_extra={'x-assistant': {'effect': 'write'}}
 )
 async def archive_matter(
     matter_id: str,
-    payload: schemas.MatterVersionRequest,
+    payload: schemas.MatterArchiveRequest,
     db: DatabaseSession,
     user: CurrentUser,
 ) -> dict:
-    '需要当前expected_version。默认cancel_future_schedules=true会取消可取消的未来日程；保留日程应明确传false。cancel_reminders默认false，只有用户要求不用提醒才传true。不要将过期日程自动解释为已完成。'
+    '需要当前expected_version。默认cancel_future_schedules=true会取消可取消的未来日程；保留日程应明确传false。cancel_reminders默认false，只有用户要求不用提醒才传true。complete_open_todos默认false；明确收尾时可一并完成未完成的待办。不要将过期日程自动解释为已完成。'
     return await matters.set_status(
         db,
         user,
@@ -593,6 +593,7 @@ async def archive_matter(
         expected_version=payload.expected_version,
         cancel_reminders=payload.cancel_reminders,
         cancel_future_schedules=payload.cancel_future_schedules,
+        complete_open_todos=payload.complete_open_todos,
     )
 
 

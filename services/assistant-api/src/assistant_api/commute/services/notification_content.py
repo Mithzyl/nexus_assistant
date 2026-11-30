@@ -1,6 +1,6 @@
 """Project attributable route and forecast facts into a short Bark message."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unicodedata import east_asian_width
 from zoneinfo import ZoneInfo
 
@@ -184,9 +184,16 @@ def message(plan, stage, snapshot, reason, previous=None):
     hint = " ".join((weather.get("hint") or "天气暂缺").split())
     if lock_screen_width(hint) > LOCK_SCREEN_LINE_WIDTH:
         hint = "注意雨雪" if weather.get("severe") else "带伞" if weather.get("rain_risk") else "出门前查看天气"
-    route_limit = LOCK_SCREEN_BODY_LIMIT - len(timing) - len(hint) - 2
+    from assistant_api.commute.services.ai import preparation_minutes
+    estimate = preparation_minutes(snapshot.get("estimated_preparation_minutes"))
+    wake_hint = ""
+    if estimate is not None:
+        wake = (instant(departure) - timedelta(minutes=estimate)).astimezone(zone)
+        preceding_day = "前一晚" if wake.date() < instant(departure).astimezone(zone).date() else ""
+        wake_hint = f"{preceding_day}约{wake:%H:%M}起床｜"
+    route_limit = LOCK_SCREEN_BODY_LIMIT - len(wake_hint) - len(timing) - len(hint) - 2
     # Reserve space for wrapping at words/punctuation, keeping the other rows intact.
     route = next((choice for choice in _route_choices(snapshot, stage, reason, clock)
-                  if len(choice) <= route_limit and lock_screen_width(choice) <= 2 * LOCK_SCREEN_LINE_WIDTH - 4),
+                  if len(choice) <= route_limit and lock_screen_width(wake_hint + choice) <= 2 * LOCK_SCREEN_LINE_WIDTH - 4),
                  f"{MOBILITY.get(snapshot.get('mode'), '通勤')}｜查看路线")
-    return title, f"{route}\n{timing}\n{hint}"
+    return title, f"{wake_hint}{route}\n{timing}\n{hint}"

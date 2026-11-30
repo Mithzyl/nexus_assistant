@@ -576,9 +576,71 @@ def _serialize_todo(todo: MatterTodo) -> dict:
     }
 
 
+async def _matter_actions(db, matters, todos):
+    """Read owned calendar rows, reminders and progress cards once per page, preserving the saved next_step."""
+    from assistant_api.models import DisplayCard
+    owners = {matter.matter_id: matter.user_id for matter in matters}
+    counts = {}
+    timed = {}
+    untimed = {}
+    now = datetime.now(UTC)
+
+    def consider(mid, at, kind, title):
+        """Prefer the earliest future time; reminders win ties with the calendar entry."""
+        if at is None or ensure_aware(at) < now:
+            return
+        candidate = (ensure_aware(at), {'reminder':0, 'todo':1, 'schedule':2}[kind], title, kind)
+        if mid not in timed or candidate < timed[mid]:
+            timed[mid] = candidate
+
+    for todo in todos:
+        if todo.status == 'open' and owners.get(todo.matter_id) == todo.user_id:
+            untimed.setdefault(todo.matter_id, todo.title)
+            consider(todo.matter_id, todo.due_at, 'todo', todo.title)
+    for mid, owner, title, at in await db.execute(select(ScheduleEvent.matter_id, ScheduleEvent.user_id,
+            ScheduleEvent.title, ScheduleEvent.starts_at).where(ScheduleEvent.matter_id.in_(owners),
+            ScheduleEvent.status=='scheduled', ScheduleEvent.deleted_at.is_(None))):
+        if owners[mid] == owner:
+            counts[mid] = counts.get(mid, 0) + 1
+            consider(mid, at, 'schedule', title)
+    for mid, owner, title, at in await db.execute(select(Reminder.matter_id, Reminder.user_id,
+            Reminder.title, Reminder.trigger_at).where(Reminder.matter_id.in_(owners), Reminder.status=='pending',
+            Reminder.acknowledged_at.is_(None), Reminder.deleted_at.is_(None))):
+        if owners[mid] == owner:
+            consider(mid, at, 'reminder', title)
+    actions = {}
+    progress_summaries = {}
+    for card in await db.scalars(select(DisplayCard).where(DisplayCard.progress_matter_id.in_(owners),
+            DisplayCard.card_type=='long_task_progress')):
+        if owners[card.progress_matter_id] != card.user_id:
+            continue
+        payload = (card.content_json or {}).get('payload') or {}
+        summary_items = payload.get("latest_changes") or payload.get("completed_items")
+        if summary_items:
+            progress_summaries[card.progress_matter_id] = summary_items[0]
+        for field, kind in [('next_decisions','decision'), ('watching_items','watching')]:
+            if payload.get(field):
+                actions[card.progress_matter_id] = {'kind':kind,'title':payload[field][0]}
+                break
+    for matter in matters:
+        mid = matter.matter_id
+        if matter.status not in {'active','waiting'}:
+            actions.pop(mid, None)
+        elif mid not in actions:
+            if mid in timed:
+                at, _, title, kind = timed[mid]
+                actions[mid] = {'kind':kind, 'title':title, 'at':at}
+            elif matter.next_step:
+                actions[mid] = {'kind':'step','title':matter.next_step}
+            elif mid in untimed:
+                actions[mid] = {'kind':'todo','title':untimed[mid]}
+    return counts, actions, progress_summaries
+
+
 async def _serialize_matters(
     db: AsyncSession, matters: list[Matter]
 ) -> list[dict]:
+    """Add decision and timing summaries without changing existing progress fields."""
     if not matters:
         return []
     ids = [matter.matter_id for matter in matters]
@@ -590,6 +652,7 @@ async def _serialize_matters(
             )
         )
     ).all()
+    schedule_counts, actions, progress_summaries = await _matter_actions(db, matters, todo_rows)
     open_counts: dict[str, int] = {}
     for todo in todo_rows:
         if todo.status == "open":
@@ -614,6 +677,9 @@ async def _serialize_matters(
             "next_step": matter.next_step,
             "last_progress_at": matter.last_progress_at,
             "latest_progress": latest.get(matter.matter_id),
+            "upcoming_action": actions.get(matter.matter_id),
+            "progress_summary": progress_summaries.get(matter.matter_id),
+            "schedule_count": schedule_counts.get(matter.matter_id, 0),
             "open_todos": open_counts.get(matter.matter_id, 0),
             "created_at": matter.created_at,
             "updated_at": matter.updated_at,
@@ -982,18 +1048,27 @@ async def set_status(
     expected_version: int,
     cancel_reminders: bool = False,
     cancel_future_schedules: bool = True,
+    complete_open_todos: bool = False,
 ) -> dict:
+    """Archive or reopen an owned matter at its expected version in the same transaction as its child changes."""
     matter = await _get_matter(db, user, matter_id)
-    if matter.version != expected_version:
-        raise ConflictError("matter_changed", "事项已被其他操作修改，请刷新后再试。")
     now = datetime.now(UTC)
+    updated = await db.execute(update(Matter).where(
+        Matter.matter_id == matter_id, Matter.user_id == user.user_id, Matter.deleted_at.is_(None),
+        Matter.version == expected_version,
+    ).values(status=status, version=Matter.version + 1, archived_at=now if status == "archived" else None))
+    if updated.rowcount != 1:
+        raise ConflictError("matter_changed", "事项已被其他操作修改，请刷新后再试。")
     effect = {"cancelled_schedules": 0, "retained_schedules": 0, "readonly_schedules": 0}
-    matter.status = status
-    matter.version += 1
-    matter.archived_at = datetime.now(UTC) if status == "archived" else None
     if status == "archived":
         from assistant_api.services import commute_lifecycle
         await commute_lifecycle.stop_plans(db, user, matter_id)
+        if complete_open_todos:
+            completed = await db.execute(update(MatterTodo).where(
+                MatterTodo.user_id == user.user_id, MatterTodo.matter_id == matter_id,
+                MatterTodo.status == "open", MatterTodo.deleted_at.is_(None),
+            ).values(status="done", completed_at=now))
+            effect["completed_todos"] = completed.rowcount
         future = list(await db.scalars(select(ScheduleEvent).where(
             ScheduleEvent.user_id == user.user_id,
             ScheduleEvent.matter_id == matter_id,

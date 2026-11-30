@@ -82,3 +82,12 @@ def test_additional_buffer_must_match_total():
         _validate(valid_result(extra_buffer_seconds=600, additional_buffer_seconds=120),
                   plan=SimpleNamespace(buffer_minutes=10), snapshot=snapshot(),
                   target=datetime(2026, 10, 24, 11, 0, tzinfo=UTC))
+
+
+@pytest.mark.parametrize("estimate, expected", [(36, 36), (True, None), (-2, None), ("36", None), (241, None), (None, None)])
+def test_optional_preparation_estimate_is_separate_from_travel_buffer(estimate, expected):
+    """Keep only plausible integer model estimates without rejecting otherwise usable routes."""
+    result = _validate(valid_result(estimated_preparation_minutes=estimate), plan=SimpleNamespace(),
+                       snapshot=snapshot(), target=datetime(2026, 10, 24, 11, tzinfo=UTC))
+    assert result.get("estimated_preparation_minutes") == expected
+    assert result["extra_buffer_seconds"] == 600

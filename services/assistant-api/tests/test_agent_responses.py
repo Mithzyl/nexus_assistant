@@ -222,3 +222,158 @@ async def test_unconfirmed_write_proposal_is_rejected_without_creating_business_
     async with h.app.state.session_factory() as db:
         assert await db.scalar(select(func.count()).select_from(MatterTodo)) == 0
         assert await db.scalar(select(func.count()).select_from(Reminder)) == 0
+
+
+async def test_two_saved_drafts_visible_during_run_and_after_text_only_answer(harness):
+    """Persist two distinct drafts, then compare the live and historical public receipts."""
+    h = harness
+    local_id = await prepare_run(h)
+    from assistant_api.services.api_operations import OperationCatalog
+    uri = OperationCatalog(h.app).operations['create_structured_draft'].uri
+    definition = await send(h, envelope(h, {'decision':'call', 'call':{
+        'operation_id':'resolve_operation_definitions', 'body':{'uris':[uri]}}}, 'load-definition'))
+    assert definition.json()['execution_status'] == 'succeeded', definition.json()
+    expected = []
+    for index in range(2):
+        value = proposal()
+        value['call']['body']['title'] = f'准备资料{index}'
+        value['call']['body']['idempotency_key'] = f'draft-key-{index}'
+        response = (await send(h, envelope(h, value, f'receipt-{index}'))).json()
+        assert response['execution_status'] == 'succeeded', response
+        expected.append(response['result']['data']['draft_id'])
+    async with h.app.state.session_factory() as db:
+        row = await db.get(NexusRun, local_id)
+        live = operation_intake.response_for(row)['pending_context']['business_receipts']
+        assert [entry['record_id'] for entry in live] == expected
+        assert len({entry['receipt_id'] for entry in live}) == 2
+        row.status = 'succeeded'
+        row.result_json = {'final_text': json.dumps({'decision':'answer', 'answer':'草稿已保存', 'cards':[]})}
+        await db.commit()
+        final = operation_intake.response_for(row)['pending_context']
+        assert final['cards'] == [] and final['business_receipts'] == live
+
+
+async def test_related_creations_reuse_parent_without_creating_extra_matters(harness):
+    """An omitted parent after the first save requests clarification of grouping before writing."""
+    from assistant_api.models import Matter
+    from assistant_api.services.api_operations import OperationCatalog
+    h = harness
+    await prepare_run(h)
+    catalog = OperationCatalog(h.app)
+    uri = catalog.operations['create_todo'].uri
+    await send(h, envelope(h, {'decision':'call','call':{'operation_id':'resolve_operation_definitions',
+        'body':{'uris':[uri]}}}, 'definitions'))
+    def task(title, key, **fields):
+        """Construct a deterministic business proposal using the public create schema."""
+        return {'decision':'call','call':{'operation_id':'create_todo','body':{
+            'idempotency_key':key,'title':title,**fields}}}
+    first = (await send(h, envelope(h,task('行程：买票','first-trip-item'),'first'))).json()
+    parent = first['result']['data']['matter']
+    second = task('行程：订房','second-trip-item')
+    missing = (await send(h, envelope(h,second,'missing'))).json()
+    assert missing['execution_status']=='failed' and missing['error']['code']=='matter_group_required'
+    second['call']['body'].update(matter_id=parent['matter_id'],expected_matter_version=parent['version'])
+    saved=(await send(h,envelope(h,second,'second'))).json()
+    assert saved['result']['data']['matter']['matter_id']==parent['matter_id']
+    async with h.app.state.session_factory() as db:
+        assert await db.scalar(select(func.count()).select_from(Matter).where(Matter.user_id==h.user_a))==1
+
+
+async def test_stream_failure_and_bad_card_reference_retain_verified_write(harness):
+    """Stream errors and invalid card references both retain the actual saved draft identity."""
+    from assistant_api.services.intake_failures import public_failure
+    h = harness
+    local_id = await prepare_run(h)
+    from assistant_api.services.api_operations import OperationCatalog
+    uri = OperationCatalog(h.app).operations['create_structured_draft'].uri
+    await send(h, envelope(h, {'decision':'call','call':{'operation_id':'resolve_operation_definitions',
+        'body':{'uris':[uri]}}}, 'load'))
+    saved = (await send(h, envelope(h, execution_id='draft-save'))).json()['result']
+    bad = {'decision': 'answer', 'answer': '已保存', 'cards': [{'kind':'result','title':'安排',
+           'blocks':[{'type':'fields','items':[{'label':'安排','value':{'$result':'/missing','step':19}}]}]}]}
+    error = (await send(h, envelope(h, bad, 'bad-reference'))).json()['error']['message']
+    async with h.app.state.session_factory() as db:
+        row = await db.get(NexusRun, local_id)
+        row.status = 'failed'
+        facts = public_failure(row)['pending_context']['business_receipts']
+        assert [fact['record_id'] for fact in facts] == [saved['data']['draft_id']]
+    assert 'receipt_id=draft-save' in error and 'step=1' in error
+
+
+def test_reminder_associations_do_not_imply_other_records_were_modified():
+    """A reminder with foreign keys is one saved reminder, not a todo and a schedule write."""
+    from assistant_api.services.business_receipts import business_receipts
+    saved = {'effect':'write','operation_id':'acknowledge_reminder','status':'succeeded',
+             'http_status':200,'step':2,'data':{'reminder_id':'r','todo_id':'t','schedule_id':'s',
+             'status':'acknowledged','title':'出门'}}
+    facts = business_receipts({'receipts':[saved]})
+    assert [(item['record_id'],item['label']) for item in facts] == [('r','提醒已知晓')]
+
+
+async def test_two_trip_days_and_separate_task_have_only_two_parents(harness):
+    """One trip retains two consecutive calendar writes; an explicitly unrelated request can start a new matter."""
+    from assistant_api.models import Matter, ScheduleEvent
+    from assistant_api.services.api_operations import OperationCatalog
+    h = harness
+    local_id = await prepare_run(h)
+    catalog = OperationCatalog(h.app)
+    uris = [catalog.operations[name].uri for name in ('create_schedule', 'create_todo', 'update_schedule')]
+    await send(h, envelope(h, {'decision':'call','call':{'operation_id':'resolve_operation_definitions',
+        'body':{'uris':uris}}}, 'load'))
+    def create(title, day, parent=None):
+        """Build one schedule write in a deterministic trip."""
+        body = {'title':title, 'starts_at':f'2030-11-{day}T09:00:00+08:00',
+                'ends_at':f'2030-11-{day}T10:00:00+08:00','idempotency_key':f'day-key-{day}'}
+        if parent:
+            body.update(matter_id=parent['matter_id'], expected_matter_version=parent['version'])
+        return {'decision':'call','call':{'operation_id':'create_schedule','body':body}}
+    first = (await send(h, envelope(h,create('乘车', 10),'day-one'))).json()['result']['data']
+    second = (await send(h, envelope(h,create('逛公园', 11, first['matter']),'day-two'))).json()['result']['data']
+    parent = second['matter']
+    assert parent['matter_id'] == first['matter']['matter_id']
+    for index, schedule in enumerate((first['schedule'], second['schedule'])):
+        updated = (await send(h, envelope(h, {'decision':'call','call':{'operation_id':'update_schedule',
+                    'path_parameters':{'schedule_id':schedule['schedule_id']}, 'body':{
+                    'idempotency_key':f'title-key-{index}', 'expected_matter_version':parent['version'],
+                    'title':schedule['title']+'（已调整）'}}}, f'edit-{index}'))).json()
+        assert updated['execution_status'] == 'succeeded', updated
+        parent = updated['result']['data']['matter']
+    independent = {'decision':'call','new_independent_matter':True,'call':{'operation_id':'create_todo',
+                   'body':{'title':'另记一件工作待办','idempotency_key':'separate-work'}}}
+    created = (await send(h,envelope(h,independent,'separate'))).json()['result']['data']
+    assert created['matter']['matter_id'] != parent['matter_id']
+    async with h.app.state.session_factory() as db:
+        assert await db.scalar(select(func.count()).select_from(Matter).where(Matter.user_id==h.user_a)) == 2
+        assert await db.scalar(select(func.count()).select_from(ScheduleEvent).where(ScheduleEvent.matter_id==parent['matter_id'])) == 2
+        row = await db.get(NexusRun, local_id)
+        live = operation_intake.response_for(row)['pending_context']['business_receipts']
+        assert [entry['title'] for entry in live] == ['乘车','逛公园','乘车（已调整）','逛公园（已调整）','另记一件工作待办']
+        row.status = 'succeeded'
+        row.result_json = {'final_text': json.dumps({'decision':'answer','answer':'已保存','cards':[]})}
+        assert operation_intake.response_for(row)['pending_context']['business_receipts'] == live
+
+
+async def test_confirming_two_ungrouped_trip_drafts_cannot_silently_split_matter(harness):
+    """Independent previews cannot bypass grouping by confirming both later in one run."""
+    from assistant_api.services.api_operations import OperationCatalog
+    h = harness
+    await prepare_run(h)
+    catalog = OperationCatalog(h.app)
+    confirm = next(op for op in catalog.operations.values() if op.path.endswith('/{draft_id}/confirm'))
+    await send(h,envelope(h,{'decision':'call','call':{'operation_id':'resolve_operation_definitions',
+        'body':{'uris':[catalog.operations['create_structured_draft'].uri,confirm.uri]}}},'load'))
+    drafts = []
+    for index in range(2):
+        payload = proposal()
+        payload['call']['body']['title'] = f'旅行安排{index}'
+        made = (await send(h,envelope(h,payload,f'preview-{index}'))).json()
+        drafts.append(made['result']['data'])
+    def apply(draft):
+        """Confirm the actual draft version."""
+        return {'decision':'call','call':{'operation_id':confirm.operation_id,
+                'path_parameters':{'draft_id':draft['draft_id']},'headers':{'Idempotency-Key':'confirm-key'},
+                'body':{'expected_version':draft['version']}}}
+    first = (await send(h,envelope(h,apply(drafts[0]),'save-one'))).json()
+    assert first['execution_status']=='succeeded', first
+    second = (await send(h,envelope(h,apply(drafts[1]),'save-two'))).json()
+    assert second['error']['code'] == 'matter_group_required', second

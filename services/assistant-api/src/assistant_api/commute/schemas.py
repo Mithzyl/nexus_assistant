@@ -480,7 +480,16 @@ class CommuteDayChange(CommuteDayQuery):
     arrival_local_time: str = Field(pattern=r'^([01]\d|2[0-3]):[0-5]\d$',description='用户指定的当地目标到达时间；不是日程结束时间。')
 
 
+class CommutePreparationEstimate(BaseModel):
+    """Bind a model's wake-to-door estimate to the saved plan it examined."""
+    model_config = ConfigDict(extra="forbid")
+    minutes: int = Field(strict=True, ge=1, le=240, description="估计从起床到出门的分钟数，不含路程与提前到达余量。")
+    plan_revision: int = Field(ge=1, description="刚读取的当天通勤计划revision。")
+
+
 class CommuteDayRefresh(CommuteDayQuery):
     """Refresh a future day immediately, retaining its explicit override and recurring plan."""
     model_config = ConfigDict(extra='forbid')
+    preparation_estimate: CommutePreparationEstimate | None = Field(default=None,
+        description="助手可结合当天起终点、天气及出行方式估计起床到出门的准备时间。不知道时省略。")
     idempotency_key: str = Field(min_length=8,max_length=128)

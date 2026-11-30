@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 from sqlalchemy import select
+from zoneinfo import ZoneInfo
 
 from assistant_api.commute.services.notification_content import message, verified_boarding
 from assistant_api.commute.scheduler import scheduler_tick
@@ -375,3 +376,61 @@ async def test_worker_rechecks_binding_and_expiry(commute_harness, monkeypatch, 
         assert row.last_error_code == error_code
         assert row.status == ("cancelled" if disable else "expired")
     assert not sent
+
+
+@pytest.mark.asyncio
+async def test_same_day_model_estimate_reaches_three_mock_pushes(commute_harness, monkeypatch):
+    """Verify the model's persisted estimate against each phase's actual measured departure."""
+    from assistant_api.models import CommuteAdvisory
+    h = commute_harness
+    plan, sent = await setup(h, monkeypatch)
+    async with h.app.state.session_factory() as db:
+        db.add(CommuteAdvisory(
+            user_id=h.user_a, plan_id=plan["id"], local_service_date=MORNING.date()+timedelta(days=1),
+            check_id="fixed-model-check", plan_revision=plan["revision"], generated_at=EVENING,
+            expires_at=MORNING+timedelta(hours=2), quality="fresh", title="上班", summary="出行建议",
+            target_arrival_at=MORNING+timedelta(minutes=90), departure_status="upcoming", buffer_seconds=600,
+            weather_extra_buffer_seconds=0, explanation_source="model",
+            ai_analysis_json={"status":"available", "estimated_preparation_minutes":36}))
+        await db.commit()
+    await tick(h, EVENING)
+    await tick(h, MORNING)
+    h.eta.duration_seconds += 12 * 60
+    await tick(h, MORNING+timedelta(minutes=10))
+    assert len(sent) == 3
+    async with h.app.state.session_factory() as db:
+        rows = (await db.scalars(select(NotificationOutbox).order_by(NotificationOutbox.reminder_sequence))).all()
+        for push, row in zip(sent, rows, strict=True):
+            facts = row.payload_json["notification_snapshot"]
+            assert facts["estimated_preparation_minutes"] == 36
+            local = datetime.fromisoformat(facts["departure_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+            assert f"约{(local-timedelta(minutes=36)):%H:%M}起床" in push["body"].splitlines()[0]
+            assert "4路" in push["body"] and len(push["title"]) <= 15
+            assert_lock_screen_body(push["body"])
+
+
+@pytest.mark.asyncio
+async def test_evening_agent_refresh_supplies_estimate_for_morning(commute_harness, monkeypatch):
+    """Let the existing Agent estimate using this day's facts, then reuse its answer on refresh."""
+    from functools import partial
+    from assistant_api.services.execution_context import dispatch_local
+    h = commute_harness
+    plan, sent = await setup(h, monkeypatch)
+    await tick(h, EVENING)
+    assert "起床" not in sent[0]["body"]
+    date = "2026-10-26"
+    day = await h.client.post(f"/api/v1/commute-plans/{plan['id']}/days/query", headers=auth(h.token_a),
+                              json={"service_date": date})
+    facts = day.json()["preparation_context"]
+    assert facts["transport_mode"] == "transit" and facts["origin"] and facts["destination"] and facts["weather_hint"]
+    url = f"/api/v1/commute-plans/{plan['id']}/days/refresh"
+    request = {"service_date": date, "idempotency_key": "evening-agent-refresh",
+               "preparation_estimate": {"minutes": 44, "plan_revision": plan["revision"]}}
+    assert (await h.client.post(url, headers=auth(h.token_a), json=request)).status_code == 403
+    dispatch = partial(dispatch_local, h.app, user_id=h.user_a, local_run_id="fixture-commute-agent")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=dispatch), base_url="http://isolated") as agent:
+        refreshed = await agent.post(url, json=request)
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["applied"]
+    await tick(h, MORNING)
+    assert "约06:36起床" in sent[1]["body"].splitlines()[0]

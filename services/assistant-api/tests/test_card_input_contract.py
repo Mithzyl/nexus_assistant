@@ -197,3 +197,15 @@ def test_text_only_answers_and_questions_never_get_automatic_cards(decision):
     assert (projected['answer'] or projected['clarify']) == (decision.get('answer') or decision.get('question'))
     if 'choices' in decision:
         assert projected['pending_context']['choices'] == decision['choices']
+
+
+def test_card_binds_to_returned_receipt_identity_after_another_call():
+    """The exact returned receipt selects its own data even when a later operation has a different value."""
+    first = {**receipt({'title':'上午开会'}), 'receipt_id':'actual-a'}
+    last = {**receipt({'title':'下午开会'}), 'receipt_id':'actual-b'}
+    binding = card({'$result':'/title','receipt_id':'actual-a'})
+    assert Draft202012Validator(response_cards.presentation_schema()).is_valid(binding)
+    saved = response_cards.prepare_cards([binding], last, results={'1':first,'2':last})[0]
+    assert saved['blocks'][0]['items'][0]['value'] == '上午开会'
+    with pytest.raises(ValueError):
+        response_cards.prepare_cards([card({'$result':'/title','receipt_id':'other-run'})],last,results={'2':last})

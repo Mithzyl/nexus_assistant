@@ -279,7 +279,7 @@ async def materialize_follow_up_rules(app, *, now):
                     key=f'commute:{plan.plan_id}:{day.isoformat()}:'+('evening:' if phase=='evening' else '')+f'v{plan.revision}'
                     if await db.scalar(select(FollowUp.follow_up_id).where(FollowUp.user_id==plan.user_id,FollowUp.idempotency_key==key)):
                         continue
-                    instruction=f'更新{day.isoformat()}的通勤出行安排。先读取该日期get_commute_day，若status=past或inactive则安静结束，不改历史。否则调用refresh_commute_day立即重测并保存同一天安排，返回真实出发时间和结果卡片。只更新所指日期，不修改长期配置。计划ID：{plan.plan_id}。'
+                    instruction=f'更新{day.isoformat()}的通勤出行安排。先读取该日期get_commute_day，若status=past或inactive则安静结束，不改历史。否则根据preparation_context里的起终点、出行方式和已有天气，估计当天起床到出门所需分钟数。缺少依据可以省略，不虚构个人习惯或天气，不把车程和到达余量算进准备时间。将估计值及刚读取的revision放入preparation_estimate，再调用refresh_commute_day立即重测并保存同一天安排，返回真实出发时间和结果卡片。只更新所指日期，不修改长期配置。计划ID：{plan.plan_id}。'
                     payload=FollowUpCreate.model_validate({'idempotency_key':key,'matter_id':matter.matter_id,'title':plan.name+('次日出行安排' if phase=='evening' else '出行更新'),'instruction':instruction,'execution_mode':'execute','references':[{'name':'commute_day','operation_id':read.operation_id,'path_parameters':{'plan_id':plan.plan_id},'body':{'service_date':str(day)}}],'trigger':{'kind':'time','at':at.astimezone(UTC).isoformat()},'stop_when':[{'reference':'commute_day','field':'/revision','operator':'ne','value':plan.revision},{'reference':'commute_day','field':'/status','value':'past'},{'reference':'commute_day','field':'/status','value':'inactive'}]})
                     await create_rule(app,db,await db.get(User,plan.user_id),payload)
                     created+=1

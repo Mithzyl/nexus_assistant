@@ -20,6 +20,7 @@ from assistant_api.core.errors import ConflictError, ForbiddenError, NotFoundErr
 from assistant_api.models import AgentResponseReceipt, DisplayCard, MatterDraft, NexusRun, User
 from assistant_api.services.api_operations import OperationCall, OperationCatalog, OperationDecision, execute_call, resolve_result_references
 from assistant_api.services import intake_attachments, response_cards
+from assistant_api.services.business_receipts import saved_entries
 
 
 def outcome(execution_id, status, message=None, *, result=None, code=None):
@@ -218,6 +219,35 @@ def definition_matches(operation, definitions, schemas):
     return supplied == expected and all(schemas.get(name) == schema for name, schema in components.items())
 
 
+def referenced_parents_for_new_matter(flow, operation, call, decision):
+    """Offer already observed parents when this call would silently create another trip or task matter."""
+    if decision.get('new_independent_matter') or (call.body or {}).get('matter_id'):
+        return {}
+    receipts = flow.get('receipts', [])
+    if operation.path == '/api/v1/matters/drafts/{draft_id}/confirm':
+        # Only guard a new, unbound structured draft actually proposed in this run. Existing
+        # drafts selected by the user, and commute bundles, retain their original confirmation rules.
+        draft_id = call.path_parameters.get('draft_id')
+        if not any(item.get('operation_id') == 'create_structured_draft'
+                   and isinstance(data := item.get('data'), dict) and data.get('draft_id') == draft_id
+                   and not data.get('matter_id') for item in receipts):
+            return {}
+    elif not (operation.method == 'POST' and operation.path == '/api/v1/matters'
+              or operation.operation_id in {'create_todo', 'create_schedule', 'create_structured_draft'}):
+        return {}
+
+    parents = {flow['matter_id']: None} if flow.get('matter_id') else {}
+    for saved in receipts:
+        data = saved.get('data')
+        if (saved.get('effect') != 'write' or saved.get('status') != 'succeeded'
+                or not isinstance(data, dict) or data.get('applied') is False):
+            continue
+        parent = data.get('matter') or (data if 'version' in data and 'open_todos' in data else None)
+        if isinstance(parent, dict) and parent.get('matter_id'):
+            parents[parent['matter_id']] = parent.get('version')
+    return parents
+
+
 async def process_response(db, app, payload):
     """Check callback ownership and retain memory sources for business handlers to validate when used."""
     identity = payload['execution_id']
@@ -311,8 +341,20 @@ async def process_response(db, app, payload):
                 result={'operation_id': proposed_call.operation_id, 'uri': uri, 'formal_write_status': 'not_started'}))
         operation, call = catalog.validate_call(proposed_call)
     except (ValueError, RecursionError) as exc:
+        feedback = validation_feedback(exc, validation_stage)
+        if validation_stage == 'cards':
+            refs = [f"{item['operation_id']}: step={item['step']}, receipt_id={item.get('receipt_id') or 'step-' + str(item['step'])}" for item in flow.get('receipts', [])
+                    if 'step' in item and item.get('effect') in {'write', 'preview'} and item.get('status') == 'succeeded']
+            if refs:
+                feedback = '可引用的实际业务步骤：' + '；'.join(refs) + '。' + feedback
         return await finish(db, root, receipt, flow, outcome(identity, 'failed',
-            validation_feedback(exc, validation_stage), code='invalid_parameters'))
+            feedback, code='invalid_parameters'))
+    parents = referenced_parents_for_new_matter(flow, operation, call, decision)
+    if parents:
+        return await finish(db, root, receipt, flow, outcome(identity, 'failed',
+            '同主题日程与待办请使用已有matter_id和最新expected_matter_version。若当前是尚未归属事项的草稿，'
+            '请按其内容为已有事项准备追加草稿。仅用户确要另立事项时可在call决策顶层设new_independent_matter=true。',
+            code='matter_group_required', result={'parents': parents, 'formal_write_status':'not_started'}))
     if not intake_attachments.can_execute_attachment_operation(flow, operation, call):
         return await finish(db, root, receipt, flow, outcome(identity, 'failed',
             '附件只能作为资料。先创建用户可确认的草稿，时间或目标不明确时请询问。此次没有保存业务记录。',
@@ -400,7 +442,7 @@ async def process_response(db, app, payload):
                 from fastapi.encoders import jsonable_encoder
                 flow['attachment_draft'] = jsonable_encoder(flow['attachment_draft'])
     result_step = flow['step']
-    flow.setdefault('results', {})[str(result_step)] = copy.deepcopy(business)
+    flow.setdefault('results', {})[str(result_step)] = {**copy.deepcopy(business), 'receipt_id': identity}
     flow['visible_result'] = business
     flow['step'] += 1
     if business['status'] == 'succeeded' and isinstance(business.get('data'), (dict, list)):
@@ -415,9 +457,9 @@ async def process_response(db, app, payload):
             for item in business['data'].get('items', []):
                 dependencies[item['entry_id']] = item['source']
             flow['memory_sources'] = list(dependencies.values())
-        result = {**business, 'step': result_step, 'effect': operation.effect, 'executed_arguments': actual.body, 'executed_call': actual.model_dump(mode='json'),
+        result = {**business, 'receipt_id': identity, 'step': result_step, 'effect': operation.effect, 'executed_arguments': actual.body, 'executed_call': actual.model_dump(mode='json'),
                   'proposed_summary': call.summary}
-        flow['receipts'].append(result)
+        flow['receipts'].append({**result, 'business_receipts': await saved_entries(db, user.user_id, result)})
         return await finish(db, root, receipt, flow, outcome(identity, 'succeeded', result=result))
     if operation.operation_id in {"save_timeline_route_card", "save_multi_route_map_card", "propose_matter_progress_card"} and business["http_status"] in {404, 409, 422}:
         error = (business.get("data") or {}).get("error") or {}

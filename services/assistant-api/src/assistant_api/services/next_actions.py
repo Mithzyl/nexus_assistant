@@ -2,12 +2,12 @@
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from assistant_api.commute.timeutil import ensure_aware, resolve_local_minutes
 from assistant_api.core.errors import ConflictError, InvalidRequestError, NotFoundError
-from assistant_api.models import Matter, MatterTodo, NextActionCommandReceipt, NextActionState, ScheduleEvent, UserAvailability
+from assistant_api.models import Matter, MatterTodo, NextActionCommandReceipt, NextActionState, Reminder, ScheduleEvent, UserAvailability
 from assistant_api.models.base import new_id
 from assistant_api.schemas.next_actions import AvailabilityRead, NextActionRead, NextActionReceipt
 from assistant_api.services import memory_applications
@@ -142,6 +142,7 @@ def _todo_action(row, matter, now, boundary, availability_status):
             ensure_aware(row.created_at), row.todo_id), {
         'kind':'todo','record_id':row.todo_id,'title':row.title,'matter_id':matter.matter_id,
         'matter_version':matter.version,'state':state,'reason':reason,'due_at':due,
+        'reminder_at':ensure_aware(row.reminder_at) if row.reminder_at else None,
         'window_end':limit if limit>now else None,'estimated_duration_minutes':duration,
         'actions':['view','complete','reschedule','snooze','dismiss'],
         'record_updated_at':ensure_aware(row.updated_at)}
@@ -154,6 +155,12 @@ async def _calculate(db, user, default_timezone, now, feedback):
     start, end = (resolve_local_minutes(day, 0, config.timezone)
                   for day in (local_day, local_day+timedelta(days=1)))
     todos, schedules = await _records(db, user.user_id, start, end)
+    # Only reminders attached to the recommended schedule belong on its card.
+    schedule_ids = [row.schedule_id for row, _ in schedules]
+    reminder_times = dict((await db.execute(select(Reminder.schedule_id, func.min(Reminder.trigger_at))
+        .where(Reminder.user_id == user.user_id, Reminder.schedule_id.in_(schedule_ids),
+               Reminder.todo_id.is_(None), Reminder.status == 'pending', Reminder.deleted_at.is_(None))
+        .group_by(Reminder.schedule_id))).all()) if schedule_ids else {}
     departures = await saved_departures(db,user,[row for row,_ in schedules],now)
     intervals = _intervals(config, local_day)
     busy = []
@@ -178,6 +185,8 @@ async def _calculate(db, user, default_timezone, now, feedback):
             reason += '目前没有可用的已保存路线，无法确认出发时间。'
         item = {'kind':'schedule','record_id':row.schedule_id,'title':row.title,'matter_id':row.matter_id,
             'matter_version':matter.version if matter else None,'starts_at':begins,
+            'ends_at':ends if row.ends_at else None,
+            'reminder_at':ensure_aware(reminder_times[row.schedule_id]) if row.schedule_id in reminder_times else None,
             'state':'departure_due' if due else 'upcoming_schedule',
             'reason':reason,'destination':row.location or row.location_address,'route_status':route_status,
             'departure_at':depart_at,'commute_plan_id':plan_id,

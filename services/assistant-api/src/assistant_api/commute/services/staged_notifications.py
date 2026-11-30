@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
+from assistant_api.commute.services.ai import preparation_minutes
 from assistant_api.commute.timeutil import ensure_aware
 from assistant_api.core.observability import emit_event
 from assistant_api.models import CommuteAdvisory, CommuteCheck, CommuteInstance, CommutePlan, Matter, NotificationOutbox, User
@@ -255,7 +256,34 @@ def payload_for_delivery(payload, plan, stage, *, day, now):
             "aps": {"alert": {"title": title, "body": body}}}
 
 
-async def save_snapshot(db, settings, plan, instance, schedule, route, *, weather=None, check=None, now):
+async def _latest_preparation_estimate(db, plan, instance, previous, supplied, target, now):
+    """Use the latest available estimate for this owner, plan revision, arrival and service day."""
+    if supplied is not None:
+        return supplied, now.isoformat()
+    prior_at = None
+    minutes = None
+    if previous.get("plan_revision") == plan.revision and previous.get("target_arrival_at") == target:
+        minutes = preparation_minutes(previous.get("estimated_preparation_minutes"))
+        prior_at = instant(previous.get("preparation_estimated_at")) if minutes else None
+    query = select(CommuteAdvisory).where(
+        CommuteAdvisory.user_id == plan.user_id, CommuteAdvisory.plan_id == plan.plan_id,
+        CommuteAdvisory.plan_revision == plan.revision, CommuteAdvisory.local_service_date == instance.local_service_date,
+        CommuteAdvisory.target_arrival_at == ensure_aware(instance.target_arrival_at),
+        CommuteAdvisory.explanation_source == "model", CommuteAdvisory.generated_at <= now,
+        CommuteAdvisory.ai_analysis_json["estimated_preparation_minutes"].as_integer().between(1, 240),
+    ).order_by(CommuteAdvisory.generated_at.desc()).limit(1)
+    if prior_at:
+        query = query.where(CommuteAdvisory.generated_at > prior_at)
+    row = await db.scalar(query)
+    if row:
+        estimate = preparation_minutes(row.ai_analysis_json.get("estimated_preparation_minutes"))
+        if row.ai_analysis_json.get("status") == "available" and estimate is not None:
+            return estimate, ensure_aware(row.generated_at).isoformat()
+    return minutes, prior_at.isoformat() if prior_at else None
+
+
+async def save_snapshot(db, settings, plan, instance, schedule, route, *, weather=None, check=None, now,
+                        estimated_preparation_minutes=None):
     """Save notification facts and refresh pending content inside the route transaction."""
     previous = instance.notification_snapshot_json or {}
     target = ensure_aware(instance.target_arrival_at).isoformat()
@@ -278,6 +306,10 @@ async def save_snapshot(db, settings, plan, instance, schedule, route, *, weathe
         "boarding": verified_boarding(route.get("transit_boarding"), plan=plan,
                                       day=instance.local_service_date, now=now), "weather": weather,
     }
+    estimate, estimated_at = await _latest_preparation_estimate(
+        db, plan, instance, previous, estimated_preparation_minutes, target, now)
+    if estimate is not None:
+        snapshot.update(estimated_preparation_minutes=estimate, preparation_estimated_at=estimated_at)
     instance.notification_snapshot_json = snapshot
     pending_stages = set((await db.scalars(select(NotificationOutbox.notification_stage).where(
         NotificationOutbox.instance_id == instance.instance_id, NotificationOutbox.status == "pending",

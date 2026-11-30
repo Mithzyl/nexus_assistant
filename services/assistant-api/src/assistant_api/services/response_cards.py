@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, field_validator
 
-from assistant_api.services.api_operations import read_result_pointer, resolve_result_references
+from assistant_api.services.api_operations import read_result_pointer, referenced_receipt, resolve_result_references
 
 
 class CardModel(BaseModel):
@@ -176,9 +176,9 @@ def resolve_card_values(value, receipt: dict | None, item=None, depth: int = 0, 
     if '$result' in value:
         if 'where' in value:
             return resolve_result_references(value, receipt, results=results)
-        if set(value) - {'$result', 'step', 'field'}:
+        if set(value) - {'$result', 'step', 'receipt_id', 'field'}:
             raise ValueError('展示引用只允许读取真实结果。')
-        source = results.get(str(value['step'])) if 'step' in value and results else receipt
+        source = referenced_receipt(value, receipt, results)
         if not source or source.get('status') != 'succeeded':
             raise ValueError('没有可展示的成功结果。')
         selected = read_result_pointer(source.get('data'), value['$result'])
@@ -279,8 +279,8 @@ def presentation_schema() -> dict:
     definitions = schema['$defs']
     definitions['ResultBinding'] = {'type': 'object', 'properties': {
         '$result': {'type': 'string'}, 'step': {'type': 'integer', 'minimum': 0},
-        'field': {'type': 'string'}, 'where': {'type': 'object', 'minProperties': 1}},
-        'required': ['$result'], 'additionalProperties': False}
+        'receipt_id': {'type':'string','minLength':1}, 'field': {'type': 'string'}, 'where': {'type': 'object', 'minProperties': 1}},
+        'required': ['$result'], 'not': {'required': ['receipt_id', 'step']}, 'additionalProperties': False}
     definitions['ItemBinding'] = {'type': 'object', 'properties': {'$item': {'type': 'string'}},
         'required': ['$item'], 'additionalProperties': False}
     definitions['ValueBinding'] = {'oneOf': [{'$ref': '#/$defs/ResultBinding'}, {'$ref': '#/$defs/ItemBinding'}]}

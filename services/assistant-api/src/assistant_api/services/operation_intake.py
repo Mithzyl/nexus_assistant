@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from assistant_api.core.errors import AssistantError, ConflictError, NotFoundError
 from assistant_api.models import NexusRun
+from assistant_api.services.business_receipts import business_receipts
 from assistant_api.services.execution_context import ExecutionContext
 from assistant_api.services import ai_tasks, intake_attachments, intake_replies, matter_plan, run_service, response_cards, task_memory
 from assistant_api.services.api_operations import OperationCatalog, OperationDecision, search_terms
@@ -97,6 +98,8 @@ def response_for(row: NexusRun) -> dict:
     stage = {'answer': 'completed', 'draft': 'completed', 'needs_clarification': 'awaiting_reply',
              'failed': 'failed', 'unknown': 'unknown', 'cancelled': 'cancelled'}.get(result['outcome'], row.intake_stage)
     flow = (row.context_json or {}).get('api_flow') or {}
+    if flow.get('receipts') is not None:
+        result['pending_context']['business_receipts'] = business_receipts(flow)
     if attachments := flow.get('attachments'):
         result['pending_context']['attachments'] = attachments
         if any(ref['kind'] == 'image' for ref in attachments) and result.get('answer') != intake_attachments.IMAGE_SAVED:
@@ -598,6 +601,11 @@ def workflow_configuration(context: dict) -> dict:
                      '不影响本次回答的候选整理可intent=incidental/action=propose/execution=after_answer；无明确删除意图不可忘记。'
                      'after_answer只代表已入队、applied=false，不得提前说已保存或已删除；回答后后台执行无需再调用模型。'
                      '记忆默认在当前账号通勤、事项、日程共用；来源matter_id不是使用限制，只有用户明确限定才加applicability。'
+                     '一次旅行或连续任务只建一个主事项，第一步用主题作为事项标题；可用组合草稿指定主题及第一个日程或待办。'
+                     '同主题后续创建复用成功结果的matter.matter_id与最新matter.version；修改现有日程保留所属事项。'
+                     '只有用户确要另立独立事项才在call决策顶层设置new_independent_matter=true。业务保存清单由系统显示，无需为其生成result卡。'
+                     '如需在附加卡片中引用业务值，使用真实返回的receipt_id，如{"$result":"/todo/title","receipt_id":"实际回执编号"}；'
+                     '或使用工具返回的step，不按业务调用次数推算编号。'
                      '道路走法由地图供应商计算，你负责选择地点顺序、逐段方式和时间衔接，不虚构耗时。'
                      '卡片里的提醒偏移引用真实秒数字段并使用format=relative_seconds，-900表示提前15分钟，0表示开始时提醒；耗时使用duration_seconds。不得给原始秒数标注分钟或小时，不编造换算后的结果常量。'
                      '所有输出只返回一个完整JSON对象，首字符必须为{，末字符必须为}；不要Markdown、```json或其他代码围栏，尤其最终回答必须原始JSON。')

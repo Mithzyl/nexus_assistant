@@ -326,7 +326,17 @@ class ReminderRead(BaseModel):
     deleted_at: UtcDateTime | None = None
 
 
+class UpcomingMatterAction(BaseModel):
+    """Describe the decision, task or dated action that is next for this matter."""
+    kind: Literal["decision", "watching", "step", "reminder", "schedule", "todo"]
+    title: str
+    at: UtcDateTime | None = None
+
+
 class MatterRead(BaseModel):
+    progress_summary: str | None = None
+    schedule_count: int = 0
+    upcoming_action: UpcomingMatterAction | None = None
     archive_effect: dict[str, int] | None = None
     matter_id: str
     title: str
@@ -378,6 +388,10 @@ class MatterVersionRequest(BaseModel):
     expected_version: int = Field(ge=1)
     cancel_reminders: bool = False
     cancel_future_schedules: bool = True
+
+
+class MatterArchiveRequest(MatterVersionRequest):
+    complete_open_todos: bool = Field(default=False, description="将此事项下未完成的待办一并标为完成。")
 
 
 class ConflictOptionRead(BaseModel):
@@ -1141,6 +1155,7 @@ class ScheduleListRead(BaseModel):
 
 class CommuteDayState(BaseModel):
     """Publish effective state, versions and real saved records for AI decisions and result cards."""
+    preparation_context: dict[str, str | None] | None = None
     plan_id: str
     matter_id: str | None = None
     version: int | None = None
