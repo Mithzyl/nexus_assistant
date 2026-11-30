@@ -392,3 +392,62 @@ def test_uncertain_subsequent_write_preserves_earlier_saved_receipt():
         'api_flow': {'write_tracking': True, 'receipts': [receipt, dict(receipt, effect='read')]}})
     assert write_summary(row) == {'write_state': 'uncertain', 'applied_receipts': [
         {'operation_id': 'create_schedule', 'summary': '创建评审日程'}]}
+
+
+async def test_intake_sends_user_local_calendar_time_in_nexus_system_instructions(harness, monkeypatch):
+    """Capture the real workflow request and save the fixed model's cross-year date in isolation."""
+    from zoneinfo import ZoneInfo
+
+    from assistant_api.models import UserProfile
+    from assistant_api.services import operation_intake
+
+    h = harness
+
+    class NewYearClock(datetime):
+        """Freeze the instant so UTC and the account's timezone are in different years."""
+
+        @classmethod
+        def now(cls, tz=None):
+            """Return January 1 UTC, which is still December 31 for this account."""
+            return datetime(2027, 1, 1, 1, 15, tzinfo=UTC).astimezone(tz)
+
+    account_timezone = "America/Los_Angeles"
+    async with h.app.state.session_factory() as db:
+        db.add(UserProfile(user_id=h.user_a, timezone=account_timezone))
+        await db.commit()
+
+    monkeypatch.setattr(operation_intake, "datetime", NewYearClock)
+    hold(h)
+    task = asyncio.create_task(h.client.post("/api/v1/matters/intake", headers=auth(h.token_a), json={
+        "text": "接着12月31日夜间出发的安排，把1月1日上午9点的返程写进日程。",
+        "idempotency_key": "calendar-system-prompt",
+    }))
+    final = {"decision": "answer", "answer": "返程已安排在2027年1月1日上午9点。"}
+    try:
+        for _ in range(150):
+            if h.fake.workflow_seq:
+                break
+            await asyncio.sleep(0.02)
+        assert h.fake.workflow_seq == 1
+        workflow = next(json.loads(call["body"]) for call in h.fake.calls
+                        if call["method"] == "POST" and call["path"].endswith("/agent-workflows"))
+        assert workflow["application_response_mode"] == "caller_processed"
+        instructions = workflow["application_protocol_instructions"]
+        assert account_timezone in instructions
+        assert "2026-12-31T17:15:00-08:00" in instructions and "当前自然年为 2026 年" in instructions
+        assert "从 12 月进入 1 月" in instructions and "12 月的次年" in instructions
+        assert "四位年份" in instructions and "时区偏移" in instructions
+        model_input = next(json.loads(json.loads(call["body"])["user_request"]) for call in h.fake.calls
+                           if call["method"] == "POST" and call["path"] == "/api/v1/app/runs")
+        assert model_input["now"] == "2027-01-01T01:15:00+00:00"
+        assert model_input["timezone"] == account_timezone
+        start = datetime(2027, 1, 1, 9, tzinfo=ZoneInfo(account_timezone))
+        saved = await callback(h, 1, create_proposal("跨年返程", start), "calendar-return")
+        assert saved["execution_status"] == "succeeded"
+        assert saved["result"]["data"]["schedule"]["starts_at"] == "2027-01-01T17:00:00Z"
+        assert (await callback(h, 1, final, "calendar-final"))["disposition"] == "complete"
+    finally:
+        await finish(h, final)
+        response = await asyncio.wait_for(task, 5)
+    assert response.status_code == 200 and response.json()["answer"] == final["answer"]
+    assert h.fake.run_seq == 1

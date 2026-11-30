@@ -11,6 +11,7 @@ import copy
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import Request
 from sqlalchemy import select
@@ -505,6 +506,7 @@ def workflow_configuration(context: dict) -> dict:
     The first request includes the index, resolver, and the two common schedule input schemas.
     The Agent requests business definitions by URI. The protocol distinguishes
     rolled-back conflicts from unknown writes without choosing the next action.
+    The saved task clock provides the account's local date for model reasoning.
     It never loads every application operation or lets the model select credentials.
     """
     definitions = [{k: op[k] for k in ('operation_id', 'method', 'path', 'summary') if k in op}
@@ -513,6 +515,19 @@ def workflow_configuration(context: dict) -> dict:
         {'bootstrap_operations': definitions,
          'schema_location': 'user_request.operation_index是一级简要目录，api_operations及components.schemas是本轮已提供的调用定义。definition_scope=parameters表示保留完整请求参数，简化响应说明，可以直接调用。'},
         ensure_ascii=False))
+    if "now" in context and "timezone" in context:
+        account_timezone = context["timezone"]
+        local_now = datetime.fromisoformat(context["now"]).astimezone(ZoneInfo(account_timezone))
+        instructions += (
+            f"\n本次任务的当前日期和时间为 {local_now.isoformat(timespec='seconds')}"
+            f"（用户时区 {account_timezone}），当前自然年为 {local_now.year} 年。"
+        )
+    instructions += (
+        "\n由你根据用户时区下的当前日期、这趟行程的前后顺序及用户明确给出的信息推断日期。"
+        "同一趟连续行程从 12 月进入 1 月时，若用户没有指定 1 月的年份，使用前一段 12 月的次年。"
+        "用户明确指定的年份和时区优先。不能确定日期或时刻时，用 ask_user 询问缺少的信息。"
+        "在接口参数或结构化结果中返回具体时刻时，使用含四位年份、月日、时分秒和时区偏移的 ISO 8601 完整时间。"
+    )
     instructions += ("\n分段行程或事项进展需要卡片时，从目录按需取卡片接口说明；普通问答和单条日程不用取。"
                      "只用真实编号。保存时间轴或多路线地图后，可在终答cards中用只含card_id的对象引用；普通旧卡仍按card_schema。"
                      "本次已保存并在终答中附带完整timeline_route行程卡时，answer仅概述关键提醒、需要用户选择的建议；"
