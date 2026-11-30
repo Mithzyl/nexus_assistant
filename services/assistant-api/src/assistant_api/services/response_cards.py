@@ -155,7 +155,7 @@ def bound_field_name(binding):
 
 
 def resolve_card_values(value, receipt: dict | None, item=None, depth: int = 0, results: dict | None = None):
-    """Bind actual values and convert declared second units before validating browser-ready card fields."""
+    """Bind actual values and provide display formats for known business fields."""
     if depth > 12:
         raise ValueError('卡片内容嵌套过深')
     if isinstance(value, list):
@@ -188,6 +188,8 @@ def resolve_card_values(value, receipt: dict | None, item=None, depth: int = 0, 
         content = resolved['value']
         field=bound_field_name(value.get('value'))
         display_format=resolved.get('format')
+        if display_format is None and field in {'reminder_at', 'trigger_at', 'starts_at', 'ends_at'}:
+            resolved['format'] = 'datetime'
         if field in {'reminder_offset_seconds','schedule_offset_seconds'}:
             # These API fields are signed seconds, even when a model labels them
             # "提前分钟" and requests a raw number. Never present -900 as minutes.

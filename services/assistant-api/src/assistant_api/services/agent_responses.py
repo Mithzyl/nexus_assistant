@@ -399,7 +399,8 @@ async def process_response(db, app, payload):
                 # The flow is JSON stored in SQLite. Project dates exactly as the API does.
                 from fastapi.encoders import jsonable_encoder
                 flow['attachment_draft'] = jsonable_encoder(flow['attachment_draft'])
-    flow.setdefault('results', {})[str(flow['step'])] = copy.deepcopy(business)
+    result_step = flow['step']
+    flow.setdefault('results', {})[str(result_step)] = copy.deepcopy(business)
     flow['visible_result'] = business
     flow['step'] += 1
     if business['status'] == 'succeeded' and isinstance(business.get('data'), (dict, list)):
@@ -414,7 +415,7 @@ async def process_response(db, app, payload):
             for item in business['data'].get('items', []):
                 dependencies[item['entry_id']] = item['source']
             flow['memory_sources'] = list(dependencies.values())
-        result = {**business, 'effect': operation.effect, 'executed_arguments': actual.body, 'executed_call': actual.model_dump(mode='json'),
+        result = {**business, 'step': result_step, 'effect': operation.effect, 'executed_arguments': actual.body, 'executed_call': actual.model_dump(mode='json'),
                   'proposed_summary': call.summary}
         flow['receipts'].append(result)
         return await finish(db, root, receipt, flow, outcome(identity, 'succeeded', result=result))

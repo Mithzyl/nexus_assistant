@@ -91,6 +91,18 @@ def test_advice_literals_remain_supported(kind):
     assert response_cards.prepare_cards([value], None)[0]['blocks'][0]['items'][0]['value'] == '建议先整理资料'
 
 
+def test_result_card_defaults_bound_reminder_time_to_datetime():
+    """Expose a browser display hint for a bound reminder time with no explicit format."""
+    value = {'kind': 'result', 'title': '待办', 'blocks': [{'type': 'fields', 'items': [
+        {'label': '提醒时间', 'value': {'$result': '/todo/reminder_at'}},
+    ]}]}
+    reminder_at = '2026-11-30T10:00:00Z'
+    card = response_cards.prepare_cards([value], receipt({'todo': {'reminder_at': reminder_at}}))[0]
+    assert card['blocks'][0]['items'][0] == {
+        'label': '提醒时间', 'value': reminder_at, 'format': 'datetime',
+    }
+
+
 def test_legacy_top_level_status_is_ignored_instead_of_claiming_completion():
     """Retain old input compatibility while deriving status from the actual card purpose/result."""
     value = card('建议先整理资料', kind='plan')

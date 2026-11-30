@@ -90,6 +90,7 @@ async def test_resolver_then_business_call_reuses_run_and_definitions(harness):
     loaded = await deliver(h, lookup, 'resolve-index')
     assert loaded['execution_status'] == 'succeeded', loaded
     data = loaded['result']['data']
+    assert loaded['result']['step'] == 0
     assert [op['operation_id'] for op in data['api_operations']] == ['create_todo']
     assert 'TodoCreateRequest' in data['components']['schemas']
     assert (await deliver(h, lookup, 'resolve-index')) == loaded
@@ -104,6 +105,7 @@ async def test_resolver_then_business_call_reuses_run_and_definitions(harness):
     result = await deliver(h, create, 'actual-create')
     assert result['execution_status'] == 'succeeded', result
     assert result['result']['data']['todo']['title'] == '索引验证待办'
+    assert result['result']['step'] == 2
     another = json.loads(json.dumps(create))
     another['call']['body'].update(title='第二条不同待办', idempotency_key='index-second-todo')
     assert (await deliver(h, another, 'second-create'))['execution_status'] == 'succeeded'
