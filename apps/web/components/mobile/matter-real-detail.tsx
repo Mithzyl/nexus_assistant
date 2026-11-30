@@ -1,5 +1,6 @@
 "use client";
 
+import { matterNextAction } from "@/lib/mobile/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -12,6 +13,7 @@ import type {
   MatterChange,
   MatterDetail,
   MatterDraft,
+  MatterProgress,
   MatterReminder,
   MatterSchedule,
   MatterSupplement,
@@ -48,6 +50,9 @@ import {
 import {
   changeReasonText,
   describeRevert,
+  groupMatterProgress,
+  groupMatterReminders,
+  todoTimingText,
   isEditableSchedule,
   isRecordChangedError,
   summarizeMatterChange,
@@ -132,13 +137,18 @@ async function fetchRouteSummaries(
   return summaries;
 }
 
+/** Present one actionable child, keeping its reminder status beside its saved time. */
 function TodoRow({
   todo,
+  showTitle,
+  reminderDue,
   busy,
   onToggle,
   onEditTime,
 }: {
   todo: MatterTodo;
+  showTitle: boolean;
+  reminderDue: boolean;
   busy: boolean;
   onToggle: () => void;
   onEditTime: () => void;
@@ -156,11 +166,11 @@ function TodoRow({
         {todo.status === "done" ? <Check size={16} /> : <Circle size={16} />}
       </button>
       <span className="grow" style={{ textAlign: "left" }}>
-        <span style={{ display: "block" }}>{todo.title}</span>
-        <span className="micro">
-          {todo.due_at ? `截止 ${formatDateTime(todo.due_at)}` : "未设截止"}
-          {todo.reminder_at ? ` · 提醒 ${formatDateTime(todo.reminder_at)}` : " · 未设提醒"}
-          {todo.status === "done" ? " · 已完成" : ""}
+        {showTitle ? <span style={{ display: "block" }}>{todo.title}</span> : null}
+        <span className="caption">
+          {[todoTimingText(todo, formatDateTime),
+            reminderDue ? "已到提醒时间" : "",
+            todo.status === "done" ? "已完成" : ""].filter(Boolean).join(" · ")}
         </span>
       </span>
       <button type="button" className="link-button" onClick={onEditTime} disabled={busy} aria-label={`调整 ${todo.title} 的时间`}>
@@ -767,17 +777,15 @@ export function MatterRealDetail({ id }: { id: string }) {
   const pendingReminders = matter.reminders.filter(
     (reminder) => reminder.status === "scheduled",
   );
-  const openReminders = matter.reminders.filter(
-    (reminder) => reminder.status === "scheduled" || reminder.status === "due",
-  );
+  const { separateReminders: openReminders, dueTodoIds } = groupMatterReminders(matter.todos, matter.reminders);
+  const nextAction = matterNextAction(matter);
   const futureSchedules = matter.schedules.filter(
     (schedule) =>
       !schedule.deleted_at && schedule.status === "scheduled" &&
       new Date(schedule.starts_at).getTime() > Date.now(),
   );
   const primarySchedule = futureSchedules[0] ?? matter.schedules.find((schedule) => !schedule.deleted_at) ?? null;
-  // Supplement originals are rendered once in their own section, never twice.
-  const visibleProgress = matter.progress.filter((entry) => entry.kind !== "supplement");
+  const { operations, other: visibleProgress } = groupMatterProgress(matter.progress);
   return (
     <PageShell
       title="事项详情"
@@ -866,12 +874,13 @@ export function MatterRealDetail({ id }: { id: string }) {
           <div className="card card--tight">
             {matter.schedules.length === 0 &&
             openReminders.length === 0 ? (
-              <p className="caption" style={{ margin: 0 }}>还没有安排日程或提醒</p>
+              <p className="caption" style={{ margin: 0 }}>还没有单独安排日程</p>
             ) : (
               <div className="m-stack-10">
                 {matter.schedules.map((schedule) => (
                   <div key={schedule.schedule_id} id={`schedule-${schedule.schedule_id}`} className="schedule-block">
-                    <p className="card-title" style={{ fontSize: 15 }}>{schedule.title}</p>
+                    {matter.schedules.length > 1 || schedule.title !== matter.title
+                      ? <p className="card-title" style={{ fontSize: 15 }}>{schedule.title}</p> : null}
                     <p className="caption" style={{ margin: "2px 0 0" }}>
                       {formatDateTime(schedule.starts_at)}
                       {schedule.ends_at ? `–${new Date(schedule.ends_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}` : ""}
@@ -963,7 +972,7 @@ export function MatterRealDetail({ id }: { id: string }) {
                     </div>}
                   </div>
                 ))}
-                {openReminders.map((reminder) => (
+                {openReminders.map((reminder: MatterReminder) => (
                   <p key={reminder.reminder_id} className="caption" style={{ margin: "4px 0 0" }}>
                     {reminderDisplayTitle(reminder.title)} · {formatDateTime(reminder.trigger_at)} · {syncLabel(reminder)}
                     {reminder.status === "due" ? " · 等待你确认" : ""}
@@ -975,15 +984,6 @@ export function MatterRealDetail({ id }: { id: string }) {
             <div className="action-row">
               <button type="button" className="btn btn--primary btn--small" onClick={() => openQuickAdd("schedule")} disabled={Boolean(busy)}>
                 新建日程
-              </button>
-              <button type="button" className="link-button" onClick={() => {
-                setProgressError(null);
-                setProgressPendingContext({});
-                setProgressContinuationRunId(null);
-                progressOperation.current = null;
-                setProgressOpen(true);
-              }}>
-                让助手安排
               </button>
             </div>
             {matter.commute_plan_id ? (
@@ -1009,6 +1009,8 @@ export function MatterRealDetail({ id }: { id: string }) {
                   <div key={todo.todo_id} id={`todo-${todo.todo_id}`}>
                     <TodoRow
                       todo={todo}
+                      showTitle={matter.todos.length > 1 || todo.title !== matter.title || !(todo.due_at || todo.reminder_at)}
+                      reminderDue={dueTodoIds.has(todo.todo_id)}
                       busy={busy === `todo-${todo.todo_id}`}
                       onToggle={() => void toggleTodo(todo)}
                       onEditTime={() => void openTodoDraft(todo)}
@@ -1033,7 +1035,7 @@ export function MatterRealDetail({ id }: { id: string }) {
             </div>
             <div className="card card--tight">
               <div className="matter-log">
-                {visibleProgress.map((entry) => {
+                {visibleProgress.map((entry: MatterProgress) => {
                   const [date, time] = formatDateTime(entry.created_at).split(" ");
                   return (
                     <div key={entry.progress_id} className="matter-log__item">
@@ -1112,6 +1114,14 @@ export function MatterRealDetail({ id }: { id: string }) {
               </div>
             </div>
           )}
+          {operations.length > 0 ? <details className="mt-8">
+            <summary>查看操作明细（{operations.length}）</summary>
+            <ul className="compact-list">
+              {operations.map((entry: MatterProgress) => <li key={entry.progress_id}>
+                {formatDateTime(entry.created_at)} · {matterProgressText(entry.text, matter.title)}
+              </li>)}
+            </ul>
+          </details> : null}
           <p className="micro" style={{ margin: "8px 0 0" }}>
             只有最近一次调整可以撤回。
           </p>
@@ -1130,25 +1140,10 @@ export function MatterRealDetail({ id }: { id: string }) {
                   <span>最近更新</span>
                   <span>{formatDateTime(matter.updated_at)}</span>
                 </div>
-                <div className="matter-side-row">
-                  <span>下一步</span>
-                  <span>{matter.next_step || "还没定"}</span>
-                </div>
+                {nextAction ? <div className="matter-side-row">
+                  <span>下一步</span><span>{nextAction}</span>
+                </div> : null}
               </div>
-            </section>
-            <section className="card card--tight matter-side-change">
-              <h2 className="section-title" style={{ fontSize: 16, margin: 0 }}>改变安排</h2>
-              <p className="micro" style={{ marginTop: 6 }}>
-                说清楚要改哪一场、改成什么，助手会直接执行并返回结果。
-              </p>
-              <button
-                type="button"
-                className="btn btn--secondary"
-                style={{ width: "100%", marginTop: 10 }}
-                onClick={() => openChange()}
-              >
-                改变安排
-              </button>
             </section>
           </aside>
         </div>

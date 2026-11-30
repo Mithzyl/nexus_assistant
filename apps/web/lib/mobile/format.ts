@@ -108,3 +108,16 @@ export async function sha256Hex(text: string): Promise<string> {
   }
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
+
+
+/** Show a decision or the nearest saved action, rendering the instant in the reader's local time. */
+export function matterNextAction(matter: import("./api").MatterSummary): string {
+  const action = matter.upcoming_action;
+  if (!action) return matter.status === "archived" ? "" : matter.next_step ?? "";
+  if (action.at) {
+    const date = new Date(action.at);
+    const when = isoDate(date) === isoDate() ? "今天 " + formatTime(action.at) : formatDateTime(action.at);
+    return when + " " + ({reminder:"提醒",schedule:"开始",todo:"截止"}[action.kind as "reminder" | "schedule" | "todo"] ?? "");
+  }
+  return action.title;
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import { FilePlus, Camera, X } from "lucide-react";
+import { FilePlus, FileText, Camera, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ClipboardEvent, DragEvent } from "react";
 
@@ -164,7 +164,7 @@ export function SelectedAttachments({ attachments, disabled }: { attachments: Co
   </>;
 }
 
-/** Load a private original on demand and render it as text, without links, images or HTML. */
+/** Show an attachment button and load the private original as plain text only when opened. */
 function MarkdownFilePreview({ attachment }: { attachment: InputAttachment }) {
   const [open, setOpen] = useState(false);
   const [document, setDocument] = useState<(InputAttachment & { text: string }) | null>(null);
@@ -182,8 +182,8 @@ function MarkdownFilePreview({ attachment }: { attachment: InputAttachment }) {
   }, [attachment.attachment_id, open]);
 
   return <li>
-    <button type="button" className="link-button" aria-expanded={open} aria-controls={id}
-      onClick={() => setOpen((value) => !value)}>{open ? "收起" : "查看"} {attachment.filename ?? "原文件"}</button>
+    <button type="button" className={styles.filePreview} aria-expanded={open} aria-controls={id}
+      onClick={() => setOpen((value) => !value)}><FileText size={18} aria-hidden="true" /><strong>{attachment.filename ?? "文档"}</strong><span>{open ? "收起" : "预览"}</span></button>
     {open ? <div id={id} className={styles.document}>
       {error ? <p role="alert">文件打不开，可能已经被删除。可以收起后再试。</p>
         : document ? <>

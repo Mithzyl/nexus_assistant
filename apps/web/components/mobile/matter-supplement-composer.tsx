@@ -83,13 +83,11 @@ export function MatterSupplementComposer({
   };
 
   return (
-    <section className="card" aria-label="补充内容">
+    <section className="card" aria-label="记备注">
       <h2 className="section-title" style={{ fontSize: 17, margin: 0 }}>
-        补充内容
+        记备注
       </h2>
-      <p className="micro" style={{ margin: "4px 0 0" }}>
-        说明、备注或进展都可以记在这里。
-      </p>
+
 
       <textarea
         className="textarea"
@@ -109,7 +107,7 @@ export function MatterSupplementComposer({
           onClick={() => void submit()}
           disabled={saving}
         >
-          {saving ? "正在保存…" : "保存补充"}
+          {saving ? "正在保存…" : "保存备注"}
         </button>
       </div>
       {error ? (

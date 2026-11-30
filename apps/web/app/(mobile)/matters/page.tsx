@@ -1,36 +1,87 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowDownRight, Plus, RefreshCw } from "lucide-react";
 
 import { useAuth, useUI } from "@/components/mobile/providers";
-import { EmptyState, ErrorCard, LoadingCard, LoginRequired, ScreenHeader } from "@/components/mobile/ui";
+import { ConfirmDialog, EmptyState, ErrorCard, LoadingCard, LoginRequired, ScreenHeader, Sheet } from "@/components/mobile/ui";
 import { useMatters } from "@/lib/mobile/use-matters";
 import type { MatterSummary } from "@/lib/mobile/api";
-import { matterProgressText } from "@/lib/mobile/matter-draft.mjs";
+import { matterNextAction } from "@/lib/mobile/format";
+import { applyMatterSelection } from "@/lib/mobile/matter-selection.mjs";
+import { archiveMatter, deleteMatter } from "@/lib/mobile/matters-api";
 
 /** Open a matter with user-facing progress, including older structured-operation records. */
 function MatterCard({ matter }: { matter: MatterSummary }) {
+  const next = matterNextAction(matter);
+  const counts = [matter.schedule_count ? `${matter.schedule_count} 项日程` : "",
+    matter.open_todos ? `${matter.open_todos} 项待办` : ""].filter(Boolean).join(" · ");
+  const progress = matter.progress_summary?.trim();
+  const subtitle = progress && progress !== matter.title && progress !== next ? progress : counts;
   return (
     <Link href={`/matters/${matter.matter_id}`} className="card matter-card">
-      <span className="card-title" style={{ display: "block" }}>{matter.title}</span>
-      <span className="matter-card__progress">
-        {matterProgressText(matter.latest_progress, matter.title) || "还没有进展记录。"}
-      </span>
-      <span className="matter-card__next">
-        <ArrowDownRight size={13} />
-        <span>{matter.next_step || "下一步待定"}</span>
-        {matter.open_todos > 0 ? <span className="matter-card__time">{matter.open_todos} 项待办</span> : null}
-      </span>
+      <span className="card-title" style={{display:"block"}}>{matter.title}</span>
+      {subtitle ? <span className="matter-card__progress">{subtitle}</span> : null}
+      {next && next !== matter.title ? <span className="matter-card__next"><ArrowDownRight size={14}/>{next}</span> : null}
     </Link>
   );
 }
 
+/** Reset private lists and selections whenever the authenticated account changes. */
 export default function MattersPage() {
   const { state, user } = useAuth();
+  return <AccountMatters key={user?.user_id ?? state} signedIn={state === "signedIn"} accountId={user?.user_id ?? null} />;
+}
+
+/** Browse this account's matters and act on explicit selections. */
+function AccountMatters({ signedIn, accountId }: { signedIn: boolean; accountId: string | null }) {
   const { openCapture } = useUI();
-  const signedIn = state === "signedIn";
-  const matters = useMatters(signedIn, user?.user_id ?? null);
+  const matters = useMatters(signedIn, accountId);
+
+  const [managing, setManaging] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [confirming, setConfirming] = useState<"delete" | "archive" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const running = useRef(false);
+  const mounted = useRef(false);
+  const [finishTodos, setFinishTodos] = useState(true);
+  const [cancelSchedules, setCancelSchedules] = useState(true);
+  const [cancelReminders, setCancelReminders] = useState(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const rows = matters.items.filter(row => selected.includes(row.matter_id));
+
+  /** Keep successful writes, refresh server versions, and leave failed matters selected. */
+  async function applySelection() {
+    if (!confirming || running.current) return;
+    running.current = true;
+    setBusy(true);
+    try {
+      const result = await applyMatterSelection(rows, async (row) => {
+        if (!mounted.current) throw Error("已离开事项列表");
+        if (confirming === "delete") return deleteMatter(row.matter_id);
+        return archiveMatter(row.matter_id, {
+          expected_version: row.version,
+          complete_open_todos: finishTodos,
+          cancel_future_schedules: cancelSchedules,
+          cancel_reminders: cancelReminders,
+        });
+      });
+      if (!mounted.current) return;
+      setSelected(result.failedIds);
+      setFeedback(`已${confirming === "delete" ? "删除" : "归档"} ${result.succeeded} 项` +
+        (result.failedIds.length ? `，还有 ${result.failedIds.length} 项未确认，请核对后再试。` : "。"));
+      matters.refresh();
+    } finally {
+      running.current = false;
+      setBusy(false);
+      setConfirming(null);
+    }
+  }
 
   const groups: Array<{ status: "active" | "waiting" | "archived"; label: string }> = [
     { status: "active", label: "正在推进" },
@@ -68,6 +119,41 @@ export default function MattersPage() {
         }
       />
 
+      {signedIn && (matters.items.length > 0 || managing) ? <div className="action-row" style={{padding:"0 var(--m-gutter)", flexWrap:"wrap"}}>
+        <button className="link-button" disabled={busy} onClick={() => {setManaging(!managing); setSelected([]);setFeedback("");}}>
+          {managing ? "退出多选" : "多选管理"}</button>
+        {managing ? <>
+          <span>已选 {rows.length} 项</span>
+          <button className="link-button" disabled={busy || !rows.length || rows.some(row=>row.status==="archived")}
+            onClick={() => {
+              setFinishTodos(true);
+              setCancelSchedules(true);
+              setCancelReminders(true);
+              setConfirming("archive");
+            }}>批量归档</button>
+          <button className="link-button danger-text" disabled={busy || !rows.length} onClick={()=>setConfirming("delete")}>批量删除</button>
+        </> : null}
+      </div> : null}
+      {feedback ? <p role="status" style={{padding:"0 var(--m-gutter)"}}>{feedback}</p> : null}
+      <ConfirmDialog open={confirming === "delete"} title="删除所选事项？"
+        body={`将删除所选的 ${rows.length} 件事项及下属安排。`}
+        confirmLabel="确认删除" danger busy={busy}
+        onConfirm={() => void applySelection()} onCancel={() => setConfirming(null)} />
+      <Sheet title={`归档所选的 ${rows.length} 件事项？`} open={confirming === "archive"}
+        onClose={() => { if (!busy) setConfirming(null); }}>
+        <div className="m-stack-12">
+          <p>归档后会停止跟进，仍可在「已归档」查看。</p>
+          <label><input type="checkbox" checked={finishTodos} disabled={busy}
+            onChange={event => setFinishTodos(event.target.checked)} /> 将剩余待办标为完成</label>
+          <label><input type="checkbox" checked={cancelSchedules} disabled={busy}
+            onChange={event => setCancelSchedules(event.target.checked)} /> 取消之后的可编辑日程</label>
+          <label><input type="checkbox" checked={cancelReminders} disabled={busy}
+            onChange={event => setCancelReminders(event.target.checked)} /> 取消尚未到点的提醒</label>
+          <button type="button" className="btn btn--primary" disabled={busy}
+            onClick={() => void applySelection()}>{busy ? "正在归档…" : "确认归档"}</button>
+          <button type="button" className="btn btn--quiet" disabled={busy} onClick={() => setConfirming(null)}>取消</button>
+        </div>
+      </Sheet>
       {!signedIn ? (
         <div style={{ padding: "0 var(--m-gutter)" }}>
           <LoginRequired
@@ -103,7 +189,10 @@ export default function MattersPage() {
                   <span className="micro">{rows.length}</span>
                 </div>
                 <div className="m-stack-12" style={{ padding: "0 var(--m-gutter)" }}>
-                  {rows.map((matter) => <MatterCard key={matter.matter_id} matter={matter} />)}
+                  {rows.map((matter) => managing ? <div key={matter.matter_id} className="flex items-center gap-8">
+                    <input type="checkbox" aria-label={`选择${matter.title}`} disabled={busy} checked={selected.includes(matter.matter_id)}
+                      onChange={()=>setSelected(ids=>ids.includes(matter.matter_id) ? ids.filter(id=>id!==matter.matter_id) : [...ids,matter.matter_id])}/>
+                    <div className="grow"><MatterCard matter={matter}/></div></div> : <MatterCard key={matter.matter_id} matter={matter} />)}
                 </div>
               </section>
             );

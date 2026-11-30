@@ -101,10 +101,12 @@ export function conflictReasonText(reason, etaStatus) {
   return "服务器提示这段安排可能衔接不上。";
 }
 
-/** Merge older local answer cache into server history without duplicate bubbles. */
+/** Merge chat history by run; keep a received final answer while the server list still shows that run in progress. */
 export function mergeIntakeHistory(serverRows, localRows) {
-  const server = Array.isArray(serverRows) ? serverRows : [];
   const local = Array.isArray(localRows) ? localRows : [];
+  const finished = new Set(local.filter(row => row.answer).map(row => row.localRunId));
+  const server = (Array.isArray(serverRows) ? serverRows : []).filter(row =>
+    row.outcome !== "processing" || !finished.has(row.local_run_id));
   const runIds = new Set(server.map((item) => item.local_run_id).filter(Boolean));
   const fingerprints = new Set(
     server.map((item) => `${item.request_text}\u0000${item.answer || item.clarify || ""}`),
@@ -209,6 +211,41 @@ function scheduleSummary(schedule) {
 function matterSummary(matter) {
   if (!matter) return null;
   return `${matter.title || "事项"}${matter.next_step ? ` · 下一步：${matter.next_step}` : ""}`;
+}
+
+/** Draft confirmations and reversals are recorded by their own kind; manual supplements appear in the notes section. */
+export function groupMatterProgress(progress) {
+  const operations = [];
+  const other = [];
+  for (const entry of progress) {
+    if (entry.kind === "supplement") continue;
+    if (["created", "progress", "revert"].includes(entry.kind)) operations.push(entry);
+    else other.push(entry);
+  }
+  return { operations, other };
+}
+
+/** Show coincident deadlines and reminders once, preserving both meanings. */
+export function todoTimingText(todo, format) {
+  if (todo.reminder_at && todo.due_at && Date.parse(todo.reminder_at) === Date.parse(todo.due_at)) {
+    return `${format(todo.reminder_at)} 提醒并截止`;
+  }
+  return [todo.reminder_at && `${format(todo.reminder_at)} 提醒`,
+    todo.due_at && `${format(todo.due_at)} 截止`].filter(Boolean).join(" · ");
+}
+
+/** Show a live reminder once alongside its matching todo, preserving its due state. */
+export function groupMatterReminders(todos, reminders) {
+  const reminderTimeByTodo = new Map(todos.filter(todo => todo.reminder_at)
+    .map(todo => [todo.todo_id, Date.parse(todo.reminder_at)]));
+  const dueTodoIds = new Set();
+  const separateReminders = reminders.filter(reminder => {
+    if (reminder.status !== "due" && reminder.status !== "scheduled") return false;
+    if (reminderTimeByTodo.get(reminder.todo_id) !== Date.parse(reminder.trigger_at)) return true;
+    if (reminder.status === "due") dueTodoIds.add(reminder.todo_id);
+    return false;
+  });
+  return { separateReminders, dueTodoIds };
 }
 
 /** Keep saved titles intact when a backend-generated reminder already has its display prefix. */

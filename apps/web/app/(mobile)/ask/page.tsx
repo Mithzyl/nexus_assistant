@@ -69,6 +69,9 @@ interface IntakeAnswer {
 interface IntakeRequestKey {
   text: string;
   key: string;
+  composerReleased?: boolean;
+  fromComposer?: boolean;
+  memories?: SelectedMemory[];
   continuationRunId: string | null;
   attachments?: AttachmentReference[];
   ignorePendingReply?: boolean;
@@ -498,6 +501,18 @@ function AccountAskPage() {
     return () => controller.abort();
   }, [state, user?.user_id]);
 
+  /** Release only the accepted submission. Later polls must preserve a freshly typed identical draft. */
+  const releaseComposer = useCallback((request: IntakeRequestKey) => {
+    if (request.composerReleased || intakeKey.current !== request) return;
+    request.composerReleased = true;
+    writeSession(intakeRequestStorageKey, request);
+    clearAcceptedAttachments(request.attachments ?? []);
+    if (request.fromComposer !== false) {
+      setDraft(current => current.trim() === request.text ? "" : current);
+      if (readSession<string>(composerStorageKey, "").trim() === request.text) writeSession(composerStorageKey, "");
+    }
+  }, [clearAcceptedAttachments, composerStorageKey, intakeRequestStorageKey]);
+
   useEffect(() => {
     if (!trackedKey || state !== "signedIn") return;
     const controller = new AbortController();
@@ -508,16 +523,14 @@ function AccountAskPage() {
       try {
         const result = await getIntakeStatus(trackedKey, controller.signal);
         if (controller.signal.aborted) return;
+        if (intakeKey.current?.key === trackedKey) releaseComposer(intakeKey.current);
         setTrackedResult(result);
+        if (result.outcome === "processing") setOperationFailure(null);
         if (result.outcome !== "processing") {
           again = false;
           if (!processing && intakeKey.current?.key === trackedKey) {
             setRecoveryRunId(result.local_run_id);
             if (["answer", "needs_clarification", "draft"].includes(result.outcome)) {
-              const submitted = intakeKey.current.text;
-              clearAcceptedAttachments(intakeKey.current.attachments ?? []);
-              setDraft((value) => value.trim() === submitted ? "" : value);
-              if (readSession<string>(composerStorageKey, "").trim() === submitted) writeSession(composerStorageKey, "");
               intakeKey.current = null;
               writeSession(intakeRequestStorageKey, null);
               setDismissedReply(false);
@@ -554,7 +567,7 @@ function AccountAskPage() {
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [clearAcceptedAttachments, composerStorageKey, dismissedReplyStorageKey, intakeRequestStorageKey, processing, refreshServerIntake, state, trackedKey]);
+  }, [dismissedReplyStorageKey, intakeRequestStorageKey, processing, refreshServerIntake, releaseComposer, state, trackedKey]);
 
   const hasPendingCapture = serverIntakeResults.some(
     (item) => item.outcome === "processing" && (item.entry_mode === "async_capture" || Boolean(item.pending_context?.attachments?.length)),
@@ -627,7 +640,7 @@ function AccountAskPage() {
     }
   };
 
-  /** Submit through the existing intake and retain the original draft until a usable result arrives. */
+  /** Keep the original request for recovery and release the composer when durable acceptance arrives. */
   const send = useCallback(async (
     text?: string,
     continuationOverride?: string | null,
@@ -644,7 +657,7 @@ function AccountAskPage() {
     const skipPendingReply = retry ? Boolean(retry.ignorePendingReply) : !activeContinuation && ignorePendingReply;
     const dismissedReplyRunId = retry ? retry.dismissedReplyRunId
       : skipPendingReply && typeof dismissedReply === "string" ? dismissedReply : null;
-    if ((!value && !attachments.items.length) || processing || recovering || dismissingReply) return;
+    if ((!value && !attachments.items.length && !retry?.attachments?.length) || processing || recovering || dismissingReply) return;
     if (state !== "signedIn") {
       setComposerError("登录后就能交给助手，内容先留着。");
       return;
@@ -657,13 +670,13 @@ function AccountAskPage() {
     setSupplementQuestion(null);
     setClarificationContext({});
     setOperationFailure(null);
+    setRecoveryRunId(null);
     setProcessing(true);
     setStreamFailureContext(null);
     setLiveTurn({ question: value, answer: "" });
-    setDraft(original);
-    writeSession(composerStorageKey, original);
+    let accepted = false;
     try {
-      const refs = text === undefined ? await attachments.upload() : [];
+      const refs = retry && text !== undefined ? retry.attachments ?? [] : text === undefined ? await attachments.upload() : [];
       if (
         !intakeKey.current ||
         intakeKey.current.text !== value ||
@@ -674,6 +687,8 @@ function AccountAskPage() {
       ) {
         intakeKey.current = {
           text: value,
+          fromComposer: text === undefined,
+          memories: selectedMemories,
           attachments: refs,
           key: newOperationKey("web-intake"),
           continuationRunId: activeContinuation,
@@ -689,11 +704,16 @@ function AccountAskPage() {
         value,
         requestKey.key,
         activeContinuation,
-        selectedMemories,
+        requestKey.memories ?? selectedMemories,
         (answer) => setLiveTurn({ question: value, answer }),
         skipPendingReply,
         dismissedReplyRunId,
         refs,
+        () => {
+          if (accepted || intakeKey.current !== requestKey) return;
+          accepted = true;
+          releaseComposer(requestKey);
+        },
       );
       if (
         (result.outcome === "answer" && result.answer) ||
@@ -706,7 +726,7 @@ function AccountAskPage() {
         }
         setTrackedKey(null);
         setTrackedResult(null);
-        clearAcceptedAttachments(refs);
+        releaseComposer(requestKey);
         if (linkedReply) {
           setLinkedReply(null);
           window.history.replaceState(window.history.state, "", "/ask");
@@ -717,10 +737,6 @@ function AccountAskPage() {
           setServerIntakeResults((items) => items.map((item) => item.local_run_id === closedParent && item.reply_state
             ? { ...item, reply_state: "resolved" }
             : item));
-        }
-        setDraft((current) => current === original ? "" : current);
-        if (readSession(composerStorageKey, "") === original) {
-          writeSession(composerStorageKey, "");
         }
         if (intakeKey.current === requestKey) intakeKey.current = null;
         if (readSession<IntakeRequestKey | null>(intakeRequestStorageKey, null)?.key === requestKey.key) {
@@ -764,11 +780,11 @@ function AccountAskPage() {
         void refreshServerIntake();
         return;
       }
-      if (result.outcome === "processing" && refs.length) {
+      if (result.outcome === "processing") {
         void refreshServerIntake();
         return;
       }
-      if (result.outcome === "processing" || result.outcome === "unknown") {
+      if (result.outcome === "unknown") {
         setOperationFailure(
           "结果待确认，请稍后查询。",
         );
@@ -796,6 +812,10 @@ function AccountAskPage() {
     } catch (caught) {
       if (caught instanceof IntakeStreamError) {
         if (caught.localRunId) setRecoveryRunId(caught.localRunId);
+        if (caught.outcome === "processing" || (accepted && caught.code === "assistant_stream_interrupted")) {
+          void refreshServerIntake();
+          return;
+        }
         setStreamFailureContext(caught.pendingContext ?? {});
         setOperationFailure(caught.message);
         void refreshServerIntake();
@@ -821,7 +841,7 @@ function AccountAskPage() {
   }, [
     activeReplyRunId, attachments, clearAcceptedAttachments, composerStorageKey, dismissingReply, dismissedReply, dismissedReplyStorageKey, draft,
     expiresAt, ignorePendingReply, intakeRequestStorageKey, linkedReply, processing, recovering,
-    refreshServerIntake, selectedMemories, state, toast,
+    refreshServerIntake, releaseComposer, selectedMemories, state, toast,
   ]);
 
   /** Reconcile the selected history row or the currently tracked submission. */
@@ -850,7 +870,9 @@ function AccountAskPage() {
       } else if (result.outcome === "answer") {
         setContinuationRunId(null);
         setClarificationContext({});
-      } else if (result.outcome === "processing" || result.outcome === "unknown") {
+      } else if (result.outcome === "processing") {
+        if (result.request_id) { setTrackedKey(result.request_id); setTrackedResult(result); }
+      } else if (result.outcome === "unknown") {
         setOperationFailure("正在确认有没有保存好。");
       } else {
         setOperationFailure("暂时没找到这次的结果。");
@@ -876,10 +898,11 @@ function AccountAskPage() {
 
   const timeline = [...ask.items].reverse();
   const unifiedHistory = mergeIntakeHistory(
-    serverIntakeResults.filter((item) => !(liveTurn && trackedResult?.local_run_id === item.local_run_id && item.outcome === "processing"))
+    (trackedResult && !liveTurn && !serverIntakeResults.some((item) => item.local_run_id === trackedResult.local_run_id)
+      ? [trackedResult, ...serverIntakeResults] : serverIntakeResults).filter((item) => !(liveTurn && trackedResult?.local_run_id === item.local_run_id && item.outcome === "processing"))
       .map((item) => trackedResult?.local_run_id === item.local_run_id && item.outcome === "processing" ? trackedResult : item)
       .filter((item) => item.outcome !== "draft" || item.confirm_status === "confirmed" ||
-        Boolean(item.pending_context?.attachments?.length) || (item.target_lifecycle && item.target_lifecycle !== "active")),
+        Boolean(item.pending_context?.attachments?.length || item.pending_context?.business_receipts?.length) || (item.target_lifecycle && item.target_lifecycle !== "active")),
     intakeAnswers,
   );
 
@@ -1012,6 +1035,7 @@ function AccountAskPage() {
             return (
             <div key={key} ref={!liveTurn && index === unifiedHistory.length - 1 ? latestIntakeRef : undefined}>
               {isFollowUp || !question ? null : <div className="bubble-user">{question}</div>}
+              <AttachmentPreviews attachments={pendingContext?.attachments} />
               <div className={`card ask-message mt-10${isFailure ? " ask-message--failed" : ""}`}>
                 <div className="ask-message__meta">
                   {!isFailure && outcome === "answer" ? (
@@ -1027,7 +1051,7 @@ function AccountAskPage() {
                   {isFailure ? (
                     <div className="ask-failure">
                       <p className="ask-failure__title">{isFollowUp ? "这次跟进没处理完" : "这次没处理完"}</p>
-                      <IntakeFailureActions context={pendingContext} onEdit={isFollowUp ? undefined : () => {
+                      <IntakeFailureActions context={pendingContext} onEdit={isFollowUp || (draft.trim() && draft !== question) ? undefined : () => {
                         setDraft(question);
                         inputRef.current?.focus();
                       }} onCheck={serverItem ? () => void recoverResult(item.local_run_id) : undefined} details={
@@ -1041,12 +1065,11 @@ function AccountAskPage() {
                     </div>
                   ) : null}
 
-                  <AttachmentPreviews attachments={pendingContext?.attachments} />
                   {pendingContext?.attachment_notice ? <p className="body-text">{pendingContext.attachment_notice}</p> : null}
                   {pendingContext?.attachment_excerpt ? <p className="caption">文件较长，助手会按需继续阅读。你可以查看全文。</p> : null}
                   {answer ? <Markdown source={answer} /> : null}
                   {clarify ? <p className="body-text" style={{ margin: 0 }}>{clarify}</p> : null}
-                  {serverRunId && pendingContext ? <ApiOperationCard context={pendingContext} /> : null}
+                  {pendingContext ? <ApiOperationCard context={pendingContext} /> : null}
                   {outcome === "needs_clarification" && showHistoryChoices && serverRunId && pendingContext?.choices?.length ? <div className="chip-row mt-8">{pendingContext.choices.map((choice) => <button type="button" className="chip" key={choice} disabled={processing || dismissingReply} onClick={() => void send(choice, serverRunId)}>{choice}</button>)}</div> : null}
                   {outcome === "processing" && !answer ? (
                     <p className="ask-message__note" role="status">{serverItem ? progressLabel(item.stage) : "助手正在处理…"}</p>
@@ -1121,9 +1144,11 @@ function AccountAskPage() {
 
       {liveTurn ? <section className="ask-stream" aria-live="polite" ref={latestIntakeRef}>
         <div className="bubble-user">{liveTurn.question}</div>
+        <AttachmentPreviews attachments={trackedResult?.pending_context?.attachments} />
         <div className="card mt-10">
           <span className="micro">{liveTurn.answer ? "快好了，正在写回复…" : progressLabel(trackedResult?.stage)}</span>
           {liveTurn.answer ? <Markdown source={liveTurn.answer} /> : <span className="spinner" />}
+          {trackedResult?.pending_context ? <ApiOperationCard context={trackedResult.pending_context} /> : null}
         </div>
       </section> : null}
 
@@ -1219,6 +1244,29 @@ function AccountAskPage() {
       )}
 
 
+      {operationFailure && trackedResult?.outcome !== "processing" && !(recoveryRunId && serverIntakeResults.some((row) => row.local_run_id === recoveryRunId && ["failed", "unknown"].includes(row.outcome))) ? (
+        <div className="composer-operation composer-operation--amber" role="alert">
+          <strong>
+            {operationFailure.includes("正在核实") ? "正在核实结果" : "还没确认有没有保存好"}
+          </strong>
+          <p>{operationFailure}</p>
+          {streamFailureContext?.business_receipts?.length ? <ApiOperationCard context={streamFailureContext} /> : null}
+          {streamFailureContext ? <IntakeFailureActions context={streamFailureContext}
+            onEdit={!intakeKey.current || (draft.trim() && draft !== intakeKey.current.text) ? undefined : () => {
+              const saved = intakeKey.current;
+              if (saved) setDraft(saved.text);
+              inputRef.current?.focus();
+            }} onCheck={() => void recoverResult()} /> :
+          <div className="flex gap-8" style={{ flexWrap: "wrap" }}>
+            <button type="button" className="btn btn--secondary btn--small" onClick={() => void recoverResult()}>
+              查一下结果
+            </button>
+            {operationFailure === "暂时找不到刚才发送的内容。" && intakeKey.current && <button type="button" className="link-button"
+              onClick={() => { const request = intakeKey.current; if (request) void send(request.text); }}>用原请求重试</button>}
+          </div>}
+        </div>
+      ) : null}
+
       {composerError ? (
         <p className="composer-hint" style={{ position: "fixed", bottom: "calc(132px + env(safe-area-inset-bottom))", left: "50%", transform: "translateX(-50%)", width: "100%", maxWidth: 480, zIndex: 36 }} role="alert">
           {composerError}
@@ -1300,23 +1348,6 @@ function AccountAskPage() {
         </div>
       ) : null}
 
-      {operationFailure && !(recoveryRunId && serverIntakeResults.some((row) => row.local_run_id === recoveryRunId && ["failed", "unknown"].includes(row.outcome))) ? (
-        <div className="composer-operation composer-operation--amber" role="alert">
-          <strong>
-            {operationFailure.includes("正在核实") ? "正在核实结果" : "还没确认有没有保存好"}
-          </strong>
-          <p>{operationFailure}</p>
-          {streamFailureContext ? <IntakeFailureActions context={streamFailureContext}
-            onEdit={() => inputRef.current?.focus()} onCheck={() => void recoverResult()} /> :
-          <div className="flex gap-8" style={{ flexWrap: "wrap" }}>
-            <button type="button" className="btn btn--secondary btn--small" onClick={() => void recoverResult()}>
-              查一下结果
-            </button>
-
-          </div>}
-        </div>
-      ) : null}
-
       <div {...attachmentDropHandlers(attachments, state !== "signedIn" || processing || recovering)}>
         <SelectedAttachments attachments={attachments} disabled={processing || recovering} />
         <div className="composer">
@@ -1326,7 +1357,6 @@ function AccountAskPage() {
             className="composer__field"
             rows={1}
             value={draft}
-            readOnly={processing || recovering}
             onChange={(event) => {
               setDraft(event.target.value);
               setComposerError(null);

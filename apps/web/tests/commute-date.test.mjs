@@ -14,3 +14,22 @@ test("commute links fall back for missing or invalid service dates", () => {
     assert.equal(linkedCommuteDate(values, () => "2026-11-27"), "2026-11-27");
   }
 });
+
+test("the same selected day controls both panels and a passed arrival hides today's check", async () => {
+  const {commuteAdviceMode} = await import("../lib/mobile/commute-date.mjs");
+  const day = {service_date:"2026-12-01",status:"upcoming",arrival_local_time:"08:00"};
+  assert.equal(commuteAdviceMode(day, "2026-12-01", "07:59"), "today");
+  assert.equal(commuteAdviceMode(day, "2026-12-01", "08:00"), "past");
+  assert.equal(commuteAdviceMode(day, "2026-11-30", "23:00"), "selected");
+  assert.equal(commuteAdviceMode(null, "2026-12-01", "08:00"), "loading");
+});
+
+test("enabled standalone plans retain today's check only before arrival on a service day", async () => {
+  const {commuteAdviceMode} = await import("../lib/mobile/commute-date.mjs");
+  const day = {service_date:"2026-12-01",status:"inactive",arrival_local_time:"08:00"};
+  const plan = {enabled:true,matter_id:null,weekdays:[2]};
+  assert.equal(commuteAdviceMode(day,day.service_date,"07:50",plan), "today");
+  assert.equal(commuteAdviceMode(day,day.service_date,"08:00",plan), "past");
+  assert.equal(commuteAdviceMode(day,day.service_date,"07:50",{...plan,weekdays:[3]}), "selected");
+  assert.equal(commuteAdviceMode(day,day.service_date,"07:50",{...plan,matter_id:"paused"}), "selected");
+});

@@ -12,6 +12,10 @@ export interface TodayAction extends ActionTarget {
   state: string;
   reason: string;
   commute_plan_id: string | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  reminder_at?: string | null;
+  due_at?: string | null;
   departure_at: string | null;
   destination: string | null;
   actions: ("view" | "complete" | "reschedule" | "snooze" | "dismiss")[];

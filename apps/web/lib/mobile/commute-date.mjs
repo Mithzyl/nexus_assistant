@@ -7,3 +7,16 @@ export function linkedCommuteDate(values, defaultDate) {
   }
   return defaultDate();
 }
+
+/** Today's manual check handles only a still-upcoming arrival; other dates use their dated route. */
+export function commuteAdviceMode(day, today, clock, plan) {
+  if (!day) return "loading";
+  const standalone = plan?.enabled && !plan.matter_id && day.status === "inactive";
+  const weekday = new Date(day.service_date + "T12:00:00Z").getUTCDay() || 7;
+  const legacyServiceDay = standalone && plan.weekdays.includes(weekday)
+    && (!plan.effective_from || day.service_date >= plan.effective_from);
+  if (day.status !== "upcoming" && day.status !== "past" && !legacyServiceDay) return "selected";
+  if (day.status === "past" || day.service_date < today ||
+    (day.service_date === today && clock >= day.arrival_local_time)) return "past";
+  return day.service_date === today ? "today" : "selected";
+}

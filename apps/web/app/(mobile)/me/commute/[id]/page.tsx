@@ -38,7 +38,8 @@ import {
 import { useAuth, useUI } from "@/components/mobile/providers";
 import { AdvisoryCard } from "@/components/mobile/advisory-card";
 import { CommuteForm } from "@/components/mobile/commute-form";
-import { formatInTimeZone, serviceDateInTimeZone } from "@/lib/mobile/commute-day";
+import { commuteAdviceMode } from "@/lib/mobile/commute-date.mjs";
+import { formatInTimeZone, serviceDateInTimeZone, localTimeInTimeZone } from "@/lib/mobile/commute-day";
 import { CommuteDayPanel } from "@/components/mobile/commute-day-panel";
 import { HistoryAdvisoryCard } from "@/components/mobile/history-advisory-card";
 import {
@@ -103,6 +104,7 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
     signedIn ? "/api/pa/commute-plans" : null,
     { enabled: signedIn },
   );
+  const [selectedDay, setSelectedDay] = useState<CommuteDayState | null>(null);
   const [tab, setTab] = useState<"advice" | "settings">("advice");
   const [polling, setPolling] = useState(false);
   const [pending, setPending] = useState<PendingCommuteCheck | null>(null);
@@ -757,6 +759,9 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
     (pending.status === "succeeded" || pending.status === "degraded") &&
     !pending.advisoryId &&
     !active;
+  const planZone = plan.data?.timezone ?? "Asia/Shanghai";
+  const localToday = serviceDateInTimeZone(new Date(now), planZone);
+  const dayMode = commuteAdviceMode(selectedDay, localToday, localTimeInTimeZone(new Date(now), planZone), plan.data);
   const reanalyzeLabel = active ? "看看查到哪一步了" : "重新查路线";
 
   const openHistory = () => {
@@ -816,6 +821,15 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
             <div className="commute-detail">
               <div className="commute-layout">
                 <div className="commute-main">
+                  {dayMode === "past" ? <section className="card">
+                    <h2 className="card-title">{selectedDay?.service_date === localToday ? "今天的通勤时间已过" : "这一天的通勤时间已过"}</h2>
+                    {historyRows.length ? <button className="link-button" onClick={openHistory}>查看历史记录</button> : null}
+                  </section> : dayMode === "selected" && selectedDay ? <section className="card">
+                    <h2 className="card-title">{selectedDay.service_date} 出行方案</h2>
+                    <p>{selectedDay.schedule ? `建议 ${formatInTimeZone(selectedDay.schedule.starts_at, planZone, false)} 出发`
+                      : selectedDay.status === "upcoming" ? "还没有当天路线" : "这天没有通勤安排"}</p>
+                    <a className="link-button" href="#commute-day">查看这一天</a>
+                  </section> : dayMode === "today" ? <>
                   {adviceLoading ? <LoadingCard label="正在读取方案…" /> : null}
 
                   {routeNeedsNotice ? (
@@ -873,7 +887,7 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
                   ) : null}
 
                   {message ? <p className="micro amber" style={{ margin: 0 }}>{message}</p> : null}
-                  {adviceError ? <p className="caption red" style={{ margin: 0 }}>{adviceError}</p> : null}
+                  {adviceError && adviceError !== pending?.error ? <p className="caption red" style={{ margin: 0 }}>{adviceError}</p> : null}
 
                   {noAdviceResult ? (
                     <div className="card card--amber">
@@ -941,12 +955,15 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
                       </button>
                     </EmptyState>
                   ) : null}
+                </> : null}
                 </div>
 
                 <aside className="commute-side">
                   {plan.data?.enabled ? (
                     <CommuteDayPanel
                       onOpenSettings={() => setTab("settings")}
+                      now={now}
+                      onDaySelected={setSelectedDay}
                       planId={plan.data.id}
                       plan={plan.data}
                       onPlanChanged={() => void plan.reload()}
@@ -956,14 +973,12 @@ export default function CommuteDetailPage({ params }: { params: { id: string } }
                   <section className="card commute-config">
                     <div className="commute-config__head">
                       <h2>通勤安排</h2>
-                      <button type="button" className="commute-link" onClick={() => setTab("settings")}>
-                        调整计划
-                      </button>
+
                     </div>
                     <div className="commute-config__rows">
                       <div className="commute-config__row">
                         <span>时间</span>
-                        <b>{weekdayText(plan.data.weekdays)} · {plan.data.arrival_local_time} 到岗</b>
+                        <b>{weekdayText(plan.data.weekdays)} · {plan.data.arrival_local_time} 到达</b>
                       </div>
                       <div className="commute-config__row">
                         <span>路线</span>

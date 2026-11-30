@@ -18,3 +18,10 @@
   max-height: 45vh; overflow: auto; }
 
 .selectedPhoto { object-fit: cover; border-radius: .3rem; flex: 0 0 auto; }
+
+.previews { display: grid; justify-items: end; gap: .35rem; }
+.filePreview, .previews .photo { display: inline-flex; align-items: center; gap: .6rem;
+  max-width: 100%; padding: .5rem .75rem; background: var(--surface-soft, #edf3f5);
+  border: 1px solid #d6e2e7; border-radius: .65rem; color: #344e5c; text-align: start; }
+.filePreview strong { overflow-wrap: anywhere; min-width: 0; }
+.filePreview svg, .filePreview span { flex-shrink: 0; }

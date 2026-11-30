@@ -10,13 +10,15 @@
  */
 
 import { useSearchParams } from "next/navigation";
-import { linkedCommuteDate } from "@/lib/mobile/commute-date.mjs";
+import { commuteAdviceMode, linkedCommuteDate } from "@/lib/mobile/commute-date.mjs";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { CommuteDayState, CommutePlan } from "@/lib/mobile/api";
 import { ApiError } from "@/lib/mobile/api";
 import {
   formatInTimeZone,
+  localTimeInTimeZone,
+  serviceDateInTimeZone,
   nextServiceDate,
   queryCommuteDay,
   refreshCommuteDay,
@@ -52,12 +54,16 @@ export function CommuteDayPanel({
   plan,
   onPlanChanged,
   onOpenSettings,
+  onDaySelected,
+  now = Date.now(),
 }: {
   planId: string;
   plan: CommutePlan;
   /** Reload the long-term plan so later edits use the new revision. */
   onPlanChanged?: () => void;
   onOpenSettings?: () => void;
+  now?: number;
+  onDaySelected?: (day: CommuteDayState | null) => void;
 }) {
   const searchParams = useSearchParams();
   const linkedDate = linkedCommuteDate(searchParams?.getAll("service_date") ?? [], () => "");
@@ -85,6 +91,7 @@ export function CommuteDayPanel({
   const loadDay = useCallback(
     async (target: string) => {
       if (!target) {
+        ++requestSeq.current;
         setDay(null);
         setLoading(false);
         return;
@@ -208,18 +215,27 @@ export function CommuteDayPanel({
     }
   };
 
+  useEffect(() => {
+    onDaySelected?.(!loading && day?.service_date === serviceDate ? day : null);
+  }, [day, loading, serviceDate, onDaySelected]);
+
   const busy = loading || saving || refreshing;
-  const editable = day?.status === "upcoming" && day.version != null;
+  const instant = new Date(now);
+  const past = commuteAdviceMode(day, serviceDateInTimeZone(instant, plan.timezone),
+    localTimeInTimeZone(instant, plan.timezone), plan) === "past";
+  const status = day && (past ? "past" : day.status);
+  const standalone = Boolean(plan.enabled && !plan.matter_id && day?.status === "inactive");
+  const editable = status === "upcoming" && day?.version != null;
   const conflict = day?.conflict?.has_conflict ? day.conflict : null;
   const conflictItem = conflict?.conflicts?.[0] ?? null;
 
   return (
-    <section className="card card--tight" aria-label="单日通勤">
+    <section id="commute-day" className="card card--tight" aria-label="单日通勤">
       <div className="flex items-center justify-between gap-8">
         <h2 className="section-title" style={{ margin: 0, fontSize: 16 }}>
           单日通勤
         </h2>
-        {day ? <Pill tone={STATUS_TONE[day.status]}>{STATUS_LABEL[day.status]}</Pill> : null}
+        {status ? <Pill tone={STATUS_TONE[status]}>{standalone && !past ? "按长期计划" : STATUS_LABEL[status]}</Pill> : null}
       </div>
       <p className="micro" style={{ margin: "4px 0 10px" }}>
         只看某一天；改这里，长期设置不受影响。
@@ -231,6 +247,7 @@ export function CommuteDayPanel({
           className="input"
           ref={dateInput}
           type="date"
+          disabled={saving || refreshing}
           value={serviceDate}
           onChange={(event) => setServiceDate(event.target.value)}
         />
@@ -306,21 +323,22 @@ export function CommuteDayPanel({
             </div>
           ) : null}
 
-          {day.status === "past" ? <p className="caption">这天已经过去了，只能查看</p> : null}
-          {day.status === "inactive" ? <div className="action-row">
+
+          {status === "inactive" && !standalone ? <div className="action-row">
             <span>这天的通勤已经停用了</span>
             {onOpenSettings ? <button type="button" className="link-button" onClick={onOpenSettings}>去开启</button> : null}
           </div> : null}
-          {day.status === "ineligible" ? <div className="action-row">
+          {standalone && !past && onOpenSettings ? <button type="button" className="link-button" onClick={onOpenSettings}>查看长期设置</button> : null}
+          {status === "ineligible" ? <div className="action-row">
             <span>这天本来就没有安排通勤</span>
             <button type="button" className="link-button" onClick={() => dateInput.current?.focus()}>换一天看看</button>
           </div> : null}
-          {day.status === "upcoming" && day.version == null ? <div className="action-row">
+          {status === "upcoming" && day.version == null ? <div className="action-row">
             <span>页面信息有点旧了，刷新一下再改</span>
             <button type="button" className="link-button" onClick={() => void loadDay(serviceDate)}>再试一次</button>
           </div> : null}
 
-          <div className="flex gap-8" style={{ flexWrap: "wrap" }}>
+          {status === "upcoming" ? <div className="flex gap-8" style={{ flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn--secondary btn--small"
@@ -332,12 +350,12 @@ export function CommuteDayPanel({
             <button
               type="button"
               className="btn btn--quiet btn--small"
-              disabled={busy || day.status !== "upcoming"}
+              disabled={busy}
               onClick={() => void refreshDay()}
             >
               {refreshing ? "正在查路线…" : "重新查路线"}
             </button>
-          </div>
+          </div> : null}
 
           {message ? (
             <p className="micro" style={{ margin: 0 }} role="status">

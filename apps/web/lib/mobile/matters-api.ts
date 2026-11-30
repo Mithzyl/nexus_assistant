@@ -92,7 +92,8 @@ export function updateMatter(matterId: string, input: MatterUpdateInput): Promis
   });
 }
 
-export function archiveMatter(matterId: string, input: MatterVersionInput): Promise<MatterSummary> {
+/** Archive at the saved version and optionally finish open todos in the same transaction. */
+export function archiveMatter(matterId: string, input: MatterVersionInput & { complete_open_todos?: boolean }): Promise<MatterSummary> {
   return apiRequest<MatterSummary>(pa(`/matters/${id(matterId)}/archive`), {
     method: "POST",
     body: { cancel_reminders: false, ...input },
@@ -584,7 +585,7 @@ export async function streamIntakeMatter(text: string, idempotencyKey: string,
   continuationRunId: string | null | undefined,
   memoryDisclosures: import("@/components/mobile/account-memory").SelectedMemory[],
   onAnswer: (text: string) => void, ignorePendingReply = false, dismissedReplyRunId?: string | null,
-  attachments: AttachmentReference[] = []): Promise<MatterIntakeResponse> {
+  attachments: AttachmentReference[] = [], onAccepted?: () => void): Promise<MatterIntakeResponse> {
   const response = await fetch(pa("/matters/intake/stream"), {
     method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({ text, idempotency_key: idempotencyKey, entry_mode: "sync_chat",
@@ -620,7 +621,7 @@ export async function streamIntakeMatter(text: string, idempotencyKey: string,
         } catch {
           continue;
         }
-        if (parsed.type === "accepted") continue;
+        if (parsed.type === "accepted") { onAccepted?.(); continue; }
         if (parsed.type === "answer") {
           onAnswer(String(data.text ?? ""));
           continue;

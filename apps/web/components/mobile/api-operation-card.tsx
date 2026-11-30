@@ -183,6 +183,19 @@ function legacyFields(value: unknown, depth = 0): ResponseField[] {
 
 /** Honor explicit card lists, including no cards; only older responses fall back to their retained receipt. */
 export function ApiOperationCard({ context }: { context: IntakePendingContext }) {
+  if (Array.isArray(context.business_receipts)) {
+    const changes = context.business_receipts;
+    if (!changes.length && !context.cards?.length) return null;
+    return <section className={styles.stack}>
+      {changes.length ? <section aria-label="已保存的变更">
+        <h3>已保存的变更</h3>
+        <ol>{changes.map((change) => <li key={change.receipt_id + ":" + change.record_id}>
+          <strong>{change.title}</strong> · {change.label}{change.at ? " · " + formatDateTime(change.at) : ""}
+        </li>)}</ol>
+      </section> : null}
+      {context.cards?.map((card, i) => <EmbeddedResponseCard key={i} card={card} />)}
+    </section>;
+  }
   if (Array.isArray(context.cards)) {
     if (context.cards.length === 0) return null;
     return <section className={styles.stack} aria-label="助手卡片">{context.cards.map((card, i) => <EmbeddedResponseCard key={i} card={card} />)}</section>;

@@ -540,6 +540,9 @@ export type MatterTodoStatus = "open" | "done";
 export type MatterReminderStatus = "scheduled" | "due" | "acknowledged" | "cancelled";
 
 export interface MatterSummary {
+  progress_summary?: string | null;
+  schedule_count?: number;
+  upcoming_action?: {kind: "decision" | "watching" | "step" | "reminder" | "schedule" | "todo"; title: string; at?: string | null} | null;
   archive_effect?: { cancelled_schedules: number; retained_schedules: number; readonly_schedules: number } | null;
   matter_id: string;
   title: string;
@@ -1057,6 +1060,7 @@ export interface EmbeddedCard {
 }
 
 export interface IntakePendingContext {
+  business_receipts?: {receipt_id: string; record_id: string; label: string; title: string; at?: string | null}[];
   attachments?: InputAttachment[];
   attachment_notice?: string;
   attachment_excerpt?: boolean;

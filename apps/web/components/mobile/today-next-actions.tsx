@@ -10,6 +10,7 @@ import {
   type ActionTarget, type FeedbackAction, type NextActions, type TodayAction,
 } from "@/lib/mobile/next-actions-api";
 import { ErrorCard, LoadingCard, SectionHeading } from "@/components/mobile/ui";
+import { serviceDateInTimeZone, formatInTimeZone } from "@/lib/mobile/commute-day";
 import { writeSession } from "@/lib/mobile/storage";
 
 const emptyMessage = {
@@ -123,9 +124,20 @@ export function TodayNextActions({ onReschedule, onCapture, unfinishedScheduleHr
     const disabled = pending || retry.current !== null || error !== null;
     const canComplete = item.actions.includes("complete") && item.kind === "todo";
     const reason = recommendationReason(item);
+    const zone = data?.timezone ?? "Asia/Shanghai";
+    const today = serviceDateInTimeZone(new Date(), zone);
+    const sameDeadline = item.reminder_at && item.due_at && Date.parse(item.reminder_at) === Date.parse(item.due_at);
+    const times = [[item.reminder_at, sameDeadline ? "提醒并截止" : "提醒"], [sameDeadline ? null : item.due_at, "截止"], [item.starts_at, "开始"], [item.ends_at, "结束"]]
+      .flatMap(([instant, label]) => {
+        if (!instant) return [];
+        const date = serviceDateInTimeZone(new Date(instant), zone);
+        const when = date === today ? "今天 " + formatInTimeZone(instant, zone, false) : formatInTimeZone(instant, zone);
+        return [`${when} ${label}`];
+      });
     return (
       <div className="card card--tight" key={`${item.kind}:${item.record_id}`}>
         <p className="card-title">{item.state === "departure_due" ? "现在该出发 · " : ""}{item.title}</p>
+        {times.length ? <p><strong>{times.join(" · ")}</strong></p> : null}
         {label ? <p className="caption">建议出发 {label}{item.destination ? ` · ${item.destination}` : ""}</p> : null}
         {reason ? <p className="caption">{reason}</p> : null}
         {canComplete || item.actions.includes("reschedule") ? (

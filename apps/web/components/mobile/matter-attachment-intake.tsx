@@ -74,7 +74,7 @@ export function MatterAttachmentIntake({ matterId, canOrganize, onFinished }: {
 
   return <section>
     {canOrganize ? <button type="button" className="link-button" disabled={Boolean(runId)} onClick={() => setOpen(true)}>
-      交给助手整理
+      让助手整理资料
     </button> : null}
     {feedback ? <p className="caption" role="status">{feedback}</p> : null}
     <AttachmentPreviews attachments={files} />

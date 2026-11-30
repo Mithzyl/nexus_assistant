@@ -22,6 +22,10 @@ function loadTypeScriptModule(url) {
   const module = { exports: {} };
   const factory = runInNewContext(`(function(require, module, exports) { ${outputText}\n})`, {}, { filename });
   factory((name) => {
+    if (url.pathname.endsWith("/input-attachments.tsx")) {
+      if (name === "@/lib/mobile/api") return { pa: path => "/api/pa" + path };
+      if (name === "@/lib/mobile/input-attachments" || name === "@/lib/mobile/storage") return {};
+    }
     if (name === "./amap-map") return { AmapMapCanvas: () => null };
     if (name === "./route-timeline" || name === "./response-fields") return loadTypeScriptModule(new URL(name + ".tsx", url));
     if (name.endsWith(".module.css")) return { default: {} };
@@ -202,4 +206,32 @@ test("ordinary meeting receipts stay outside the travel layout", () => {
   }] };
   const html = renderToStaticMarkup(createElement(ApiOperationCard, { context }));
   assert.doesNotMatch(html, /aria-label="分段行程"/);
+});
+
+test("confirmed writes remain ordered when the model returns only text", () => {
+  const context = { cards: [], business_receipts: ["上午会议","下午会议"].map((title, i) => ({
+    receipt_id: String(i), record_id: String(i), label: "日程已更新", title,
+  })) };
+  const html = renderToStaticMarkup(createElement(ApiOperationCard, {context}));
+  assert.ok(html.indexOf("上午会议") >= 0 && html.indexOf("下午会议") > html.indexOf("上午会议"));
+});
+
+test("a failed answer with verified receipts never presents the model's proposed summary as fact", () => {
+  const { IntakeFailureActions } = loadTypeScriptModule(new URL("../components/mobile/intake-failure-actions.tsx", import.meta.url));
+  const html = renderToStaticMarkup(createElement(IntakeFailureActions, {context:{
+    write_state:"applied", business_receipts:[{receipt_id:"saved",record_id:"r",title:"开会",label:"日程已更新"}],
+    applied_receipts:[{summary:"模型预期的另一条改变"}]}}));
+  assert.doesNotMatch(html, /模型预期的另一条改变/);
+});
+
+/** Saved files remain individual accessible previews outside the assistant's prose. */
+test("saved attachments present a document preview button and a thumbnail linking to the original", () => {
+  const { AttachmentPreviews } = loadTypeScriptModule(new URL("../components/mobile/input-attachments.tsx", import.meta.url));
+  const html = renderToStaticMarkup(createElement(AttachmentPreviews, { attachments: [
+    {kind:"markdown", attachment_id:"doc-1", filename:"出行安排.md"}, {kind:"image", attachment_id:"photo-1"},
+  ] }));
+  assert.match(html, /aria-label="已保存附件"/);
+  assert.match(html, /<button[^>]+aria-expanded="false"[^>]*>.*出行安排\.md.*预览.*<\/button>/s);
+  assert.match(html, /href="\/api\/pa\/image-attachments\/photo-1\/original"/);
+  assert.match(html, /src="\/api\/pa\/image-attachments\/photo-1\/thumbnail"/);
 });
