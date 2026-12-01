@@ -9,7 +9,7 @@ import { ConfirmDialog, EmptyState, ErrorCard, LoadingCard, LoginRequired, Scree
 import { useMatters } from "@/lib/mobile/use-matters";
 import type { MatterSummary } from "@/lib/mobile/api";
 import { matterNextAction } from "@/lib/mobile/format";
-import { applyMatterSelection } from "@/lib/mobile/matter-selection.mjs";
+import { applyMatterSelection, toggleLoadedMatterGroup } from "@/lib/mobile/matter-selection.mjs";
 import { archiveMatter, deleteMatter } from "@/lib/mobile/matters-api";
 
 /** Open a matter with user-facing progress, including older structured-operation records. */
@@ -186,7 +186,14 @@ function AccountMatters({ signedIn, accountId }: { signedIn: boolean; accountId:
               <section key={group.status} className="matter-group">
                 <div className="matter-group__head flex items-center justify-between gap-12" style={{ padding: "0 var(--m-gutter)" }}>
                   <h2 className="section-title" style={{ marginBottom: 0 }}>{group.label}</h2>
-                  <span className="micro">{rows.length}</span>
+                  <div className="flex items-center gap-12">
+                    <span className="micro">{rows.length}</span>
+                    {managing && <button type="button" className="link-button" disabled={busy}
+                      onClick={() => setSelected(ids => toggleLoadedMatterGroup(ids, rows))}>
+                      {rows.every(row => selected.includes(row.matter_id)) ? "取消全选" : "全选"}
+                      <span className="sr-only">「{group.label}」</span>
+                    </button>}
+                  </div>
                 </div>
                 <div className="m-stack-12" style={{ padding: "0 var(--m-gutter)" }}>
                   {rows.map((matter) => managing ? <div key={matter.matter_id} className="flex items-center gap-8">

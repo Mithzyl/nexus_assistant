@@ -12,3 +12,14 @@ export async function applyMatterSelection(matters, apply) {
   }
   return {succeeded, failedIds};
 }
+
+/** Toggle only this group's currently loaded checkboxes, preserving selections in other groups. */
+export function toggleLoadedMatterGroup(selectedIds, rows) {
+  const selected = new Set(selectedIds);
+  const allSelected = rows.every(row => selected.has(row.matter_id));
+  for (const row of rows) {
+    if (allSelected) selected.delete(row.matter_id);
+    else selected.add(row.matter_id);
+  }
+  return [...selected];
+}

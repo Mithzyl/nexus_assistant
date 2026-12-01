@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyMatterSelection } from "../lib/mobile/matter-selection.mjs";
+import { applyMatterSelection, toggleLoadedMatterGroup } from "../lib/mobile/matter-selection.mjs";
 test("a partial batch preserves only failed selections and never repeats a completed change", async () => {
   const calls = [];
   const result = await applyMatterSelection([{matter_id:"a"},{matter_id:"b"}], async matter => {
@@ -32,4 +32,14 @@ test("the stored progress kind keeps operation text in change history and identi
   assert.deepEqual(other, rows.slice(4));
   assert.equal(todoTimingText({reminder_at:"2030-10-22T18:00:00+08:00", due_at:"2030-10-22T10:00:00Z"}, () => "18:00"), "18:00 提醒并截止");
   assert.equal(todoTimingText({reminder_at:"2030-10-22T18:00:00+08:00", due_at:"2030-10-23T10:00:00Z"}, v => v.includes("+") ? "今天" : "明天"), "今天 提醒 · 明天 截止");
+});
+
+test("select all applies to the loaded group, including new pages, preserving other groups", () => {
+  const firstPage = [{matter_id:"a"}, {matter_id:"b"}];
+  const nextPage = [...firstPage, {matter_id:"c"}];
+  const selected = toggleLoadedMatterGroup(["elsewhere", "b"], firstPage);
+  assert.deepEqual(selected, ["elsewhere", "b", "a"]);
+  assert.deepEqual(toggleLoadedMatterGroup(selected, nextPage), [...selected, "c"]);
+  assert.deepEqual(toggleLoadedMatterGroup(selected, firstPage), ["elsewhere"]);
+  assert.deepEqual(toggleLoadedMatterGroup(["elsewhere"], []), ["elsewhere"]);
 });
