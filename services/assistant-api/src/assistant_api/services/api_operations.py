@@ -91,6 +91,7 @@ def search_terms(text: str) -> set[str]:
 OPERATION_URI_PREFIX = 'assistant://operations/'
 INDEX_PAGE_SIZE = 128
 DEFINITION_RESOLVER = 'resolve_operation_definitions'
+CARD_SCHEMA_URI = 'assistant://schemas/response-cards'
 
 
 @dataclass
@@ -245,21 +246,29 @@ class OperationCatalog:
                            'summary': operation.definition.get('summary', operation.operation_id)[:180],
                            'effect': operation.effect}
                           for operation in selected],
+                'card_format': {'uri': CARD_SCHEMA_URI,
+                                'summary': '需要生成卡片时，用同一解析工具读取展示格式；可与所需业务接口一起读取。纯文字或追问不需要。'},
                 'query': query, 'offset': offset, 'limit': limit, 'total': len(operations),
                 'next_offset': offset + limit if offset + limit < len(operations) else None}
 
     def resolve_definitions(self, uris: list[str]) -> dict:
-        """Resolve only exact local identifiers, collecting shared schemas once and enforcing a response budget."""
+        """Resolve exact published operation and card-format URIs within the shared response budget."""
         from assistant_api.core.errors import InvalidRequestError
         if not 1 <= len(uris) <= 8:
             raise InvalidRequestError('operation_uri_invalid', '每次提供1至8个目录中的完整uri。')
         by_uri = {operation.uri: operation for operation in self.operations.values()}
-        if any(uri not in by_uri for uri in uris):
+        if any(uri != CARD_SCHEMA_URI and uri not in by_uri for uri in uris):
             raise InvalidRequestError('operation_uri_invalid', 'uri不存在或未发布，请从接口索引选择；不会访问外部地址。')
-        selected = [by_uri[uri] for uri in dict.fromkeys(uris)]
+        resolved_uris = list(dict.fromkeys(uris))
+        selected = [by_uri[uri] for uri in resolved_uris if uri != CARD_SCHEMA_URI]
         result = {'api_operations': [operation.model_description(include_components=False) for operation in selected],
                   'components': {'schemas': {name: schema for operation in selected for name, schema in operation.components.items()}},
-                  'resolved_uris': [operation.uri for operation in selected]}
+                  'resolved_uris': resolved_uris}
+        if CARD_SCHEMA_URI in resolved_uris:
+            from assistant_api.services.matter_plan import CARD_GUIDANCE
+            from assistant_api.services.response_cards import presentation_schema
+            result['card_schema'] = presentation_schema()
+            result['card_examples'] = CARD_GUIDANCE
         if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 150000:
             raise InvalidRequestError('operation_definitions_too_large', '定义总量过大，请减少本次uri数量后分别获取。')
         return result

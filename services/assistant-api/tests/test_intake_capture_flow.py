@@ -394,7 +394,7 @@ def test_uncertain_subsequent_write_preserves_earlier_saved_receipt():
         {'operation_id': 'create_schedule', 'summary': '创建评审日程'}]}
 
 
-async def test_intake_sends_user_local_calendar_time_in_nexus_system_instructions(harness, monkeypatch):
+async def test_intake_sends_local_calendar_time_with_fixed_nexus_system_rules(harness, monkeypatch):
     """Capture the real workflow request and save the fixed model's cross-year date in isolation."""
     from zoneinfo import ZoneInfo
 
@@ -433,14 +433,15 @@ async def test_intake_sends_user_local_calendar_time_in_nexus_system_instruction
                         if call["method"] == "POST" and call["path"].endswith("/agent-workflows"))
         assert workflow["application_response_mode"] == "caller_processed"
         instructions = workflow["application_protocol_instructions"]
-        assert account_timezone in instructions
-        assert "2026-12-31T17:15:00-08:00" in instructions and "当前自然年为 2026 年" in instructions
+        assert account_timezone not in instructions
+        assert "local_now" in instructions and "local_year" in instructions
         assert "从 12 月进入 1 月" in instructions and "12 月的次年" in instructions
         assert "四位年份" in instructions and "时区偏移" in instructions
         model_input = next(json.loads(json.loads(call["body"])["user_request"]) for call in h.fake.calls
                            if call["method"] == "POST" and call["path"] == "/api/v1/app/runs")
         assert model_input["now"] == "2027-01-01T01:15:00+00:00"
         assert model_input["timezone"] == account_timezone
+        assert model_input["local_now"] == "2026-12-31T17:15:00-08:00" and model_input["local_year"] == 2026
         start = datetime(2027, 1, 1, 9, tzinfo=ZoneInfo(account_timezone))
         saved = await callback(h, 1, create_proposal("跨年返程", start), "calendar-return")
         assert saved["execution_status"] == "succeeded"

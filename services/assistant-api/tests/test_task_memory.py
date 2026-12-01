@@ -226,18 +226,25 @@ async def test_historical_memory_tool_bodies_are_not_reinjected_as_current_facts
         assert result and result[0]['references']==[]
 
 
-async def test_full_valid_user_input_can_be_used_for_prefetch_without_truncating_the_task(harness):
-    """The 4000-character task interface cannot fail because its memory query previously allowed only 2000."""
-    h=harness
-    text='资料'*1200+'母亲出行需要少走路'
-    fact={'entry_id':str(uuid4()),'version':1,'status':'active','text':'母亲出行时不喜欢坐地铁'}
-    async with memory_upstream(h,[fact]) as (events,_):
-        response=await submit(h,text=text)
-        assert response.status_code==200,response.text
-        creation=next(event for event in events if event['path']=='/api/v1/app/runs')
-        payload=json.loads(creation['body']['user_request'])
-        assert payload['text']==text
-        assert payload['memory_context']['result']['items'][0]['entry_id']==fact['entry_id']
+async def test_full_valid_user_input_can_be_used_for_prefetch_without_truncating_the_task(harness, tmp_path):
+    """Recall an Assistant-owned preference at the end of a long input and send the full current message."""
+    from cryptography.fernet import Fernet
+
+    key_path = tmp_path / 'memory.key'
+    key_path.write_bytes(Fernet.generate_key())
+    harness.app.state.memory_store.key_path = key_path
+    saved = await harness.client.post('/api/v1/memory/commands', headers=auth(harness.token_a),
+        json={'action': 'save', 'key': 'mother-transit', 'text': '母亲出行时不喜欢坐地铁'})
+    assert saved.status_code == 200, saved.text
+
+    text = '资料' * 1200 + '母亲出行需要少走路'
+    harness.fake.final_text = '{"decision":"answer","answer":"已收到。"}'
+    response = await submit(harness, text=text)
+    assert response.status_code == 200, response.text
+    creation = next(call for call in harness.fake.calls if call['path'] == '/api/v1/app/runs')
+    payload = json.loads(json.loads(creation['body'])['user_request'])
+    assert payload['current_message']['text'] == text
+    assert payload['memory_context']['result']['items'][0]['entry_id'] == saved.json()['entry_id']
 
 
 async def test_cancelled_prefetch_is_terminal_and_replay_does_not_read_again(harness):

@@ -153,8 +153,8 @@ def recall_result(items, payload, scanned, cursor, reason, *, disabled=False):
 
 
 async def recall(client, user_id, payload, *, timezone='Asia/Shanghai', scan_limit=SCAN_LIMIT,
-                 max_result_bytes=RECALL_MAX_BYTES):
-    """Search complete entries under the caller's scan/byte limits and retain honest continuation."""
+                 max_result_bytes=RECALL_MAX_BYTES, rank_scan=False):
+    """Return API pages in storage order, or rank the full bounded scan for a first-message shortlist."""
     settings = await client.application_memory_settings(user_id)
     if type(settings.get('enabled')) is not bool:
         raise NexusProtocolError('记忆启用状态无法确认。')
@@ -165,9 +165,22 @@ async def recall(client, user_id, payload, *, timezone='Asia/Shanghai', scan_lim
     searching = any(query.strip() for query in queries)
 
     def response(next_offset, reason):
-        """Order only the consumed candidates, preserving a cursor after every inspected source row."""
+        """Choose whole entries from the scanned interval, preserving the ordinary page cursor."""
         ordered = [item for _, item in sorted(results, key=lambda pair: pair[0], reverse=True)]
-        return recall_result(ordered, payload, scanned, next_offset, reason)
+        if rank_scan:
+            selected, used = [], 0
+            for entry in ordered[:payload.limit]:
+                size = len(json.dumps(entry, ensure_ascii=False).encode())
+                if used + size > max_result_bytes:
+                    break
+                selected.append(entry)
+                used += size
+        else:
+            selected = ordered
+        result = recall_result(selected, payload, scanned, next_offset, reason)
+        if len(ordered) > len(selected):
+            result['additional_matches'] = True
+        return result
 
     while scanned < scan_limit:
         page = memory_page(await client.list_application_memory(user_id, offset=cursor, limit=min(50, scan_limit-scanned)))
@@ -179,7 +192,7 @@ async def recall(client, user_id, payload, *, timezone='Asia/Shanghai', scan_lim
             if not applicable(projection, payload.purpose, timezone, payload.matter_id):
                 continue
             rank, matches = lexical_match(item, projection, queries, [*payload.categories, *payload.tags])
-            if searching and not matches['matched_queries']:
+            if (searching or rank_scan) and not matches['matched_queries']:
                 continue
             text = item.get('text')
             if not isinstance(text, str):
@@ -190,13 +203,13 @@ async def recall(client, user_id, payload, *, timezone='Asia/Shanghai', scan_lim
             size = len(json.dumps(result, ensure_ascii=False).encode())
             if size > max_result_bytes:
                 raise NexusProtocolError('单条记忆超过读取大小限制，未截断原文或视为空结果。')
-            if result_bytes + size > max_result_bytes:
+            if not rank_scan and result_bytes + size > max_result_bytes:
                 # Resume at this complete entry, including when it is the first
                 # entry of the next upstream page. Never skip or trim its text.
                 return response(cursor + index, 'response_size')
             result_bytes += size
             results.append((rank, result))
-            if len(results) == payload.limit:
+            if not rank_scan and len(results) == payload.limit:
                 next_offset = cursor + index + 1 if index+1 < len(page['items']) else page['next_offset']
                 return response(next_offset, 'result_limit' if next_offset is not None else 'end')
         next_offset = page['next_offset']

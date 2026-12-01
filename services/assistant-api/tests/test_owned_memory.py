@@ -365,3 +365,44 @@ async def test_additive_migration_and_import_preserve_account_and_history(tmp_pa
         assert (await db.get(User,user_id)).password_verifier=='original-verifier'
         assert await db.scalar(text("SELECT version FROM schema_migrations WHERE version='0028_owned_memory'"))
     await engine.dispose()
+
+
+async def test_task_prefetch_ranks_active_owned_preferences_and_sends_compact_sources(harness, tmp_path):
+    """Read actual owner-encrypted facts into the first Agent request without exposing other accounts or history."""
+    from assistant_api.services.memory_repository import MemoryStore
+    h = harness
+    key = tmp_path / "task-memory.key"
+    key.write_bytes(base64.urlsafe_b64encode(os.urandom(32)))
+    h.app.state.memory_store = MemoryStore(h.app.state.session_factory, key)
+    h.settings.memory_prefetch_max_items = 1
+
+    async def save(token, text, action="save"):
+        """Save each fact through the authenticated management API."""
+        response = await h.client.post("/api/v1/memory/commands", headers=auth(token),
+            json={"action": action, "key": str(uuid4()), "text": text})
+        assert response.status_code == 200, response.text
+        return response.json()["entry_id"]
+
+    await save(h.token_a, "周末餐厅喜欢吃辣。")
+    await save(h.token_a, "你帮我安排一下敲鼓练习。")
+    await save(h.token_b, "我的住宿习惯是住帐篷。")
+    await save(h.token_a, "我的住宿习惯是住木屋。", "propose")
+    preferred = "周末我一般坐火车出游，住宿偏好车站附近的双床房。"
+    identity = await save(h.token_a, preferred)
+    h.fake.final_text = '{"decision":"answer","answer":"已收到。"}'
+    response = await h.client.post("/api/v1/matters/intake", headers=auth(h.token_a),
+        json={"text": "帮我规划周末旅行", "idempotency_key": "owned-active-prefetch"})
+    assert response.status_code == 200, response.text
+    creation = next(call for call in h.fake.calls if call["path"] == "/api/v1/app/runs")
+    memory = json.loads(json.loads(creation["body"])["user_request"])["memory_context"]
+    assert memory["result"]["items"] == [{"entry_id": identity, "version": 1, "text": preferred}]
+    assert not {"cache_valid", "started_at", "retrieved_at"} & memory.keys()
+    assert memory["result"]["additional_matches"] is True
+    from assistant_api.services.task_memory import prefetch
+    h.settings.memory_prefetch_max_items = 10
+    flow = {"text": "帮我规划周末旅行", "timezone": "Asia/Shanghai"}
+    full_search = await prefetch(h.app.state.memory_store, h.user_a, flow, h.settings)
+    assert {item["text"] for item in full_search["result"]["items"]} == {preferred, "周末餐厅喜欢吃辣。"}
+    empty_match = await prefetch(h.app.state.memory_store, h.user_a, {**flow, "text": "帮我一下"}, h.settings)
+    assert empty_match["confirmed_empty"] is False and empty_match["result"]["items"] == []
+    assert all("/me/user-memories" not in call["path"] for call in h.fake.calls)

@@ -127,15 +127,20 @@ def test_existing_literal_display_formats_remain_consistent_with_input_schema():
             response_cards.prepare_cards([authored], None)
 
 
-def test_seconds_and_status_display_rules_are_visible_in_schema_and_prompt():
-    """The shared prompt advertises actual results, optional cards and the supported display formats."""
+async def test_seconds_and_status_display_rules_are_visible_in_requested_format(harness):
+    """Keep safety in the protocol and return detailed display rules with the requested card schema."""
+    from assistant_api.services.api_operations import OperationCatalog
+    catalog = OperationCatalog(harness.app)
+    uri = catalog.index_page()['card_format']['uri']
+    formats = catalog.resolve_definitions([uri])
     protocol = operation_intake.workflow_configuration({'api_operations': []})['application_protocol_instructions']
     for obsolete in ('执行结果仅包含状态', '不会把原业务值交给你', '本地解析，不把正文交给模型',
                      '成功响应已包含实际结果时直接回答并绑定卡片', '请用户查看结果卡片'):
         assert obsolete not in protocol
-    assert 'todo_status' in protocol and 'cards=[]' in protocol
+    assert 'card_format' in protocol and 'cards=[]' in protocol
+    assert 'todo_status' in formats['card_examples'] and 'relative_seconds' in formats['card_examples']
     value = card({'$result': '/reminder_offset_seconds'}, format='relative_seconds')
-    assert Draft202012Validator(response_cards.presentation_schema()).is_valid(value)
+    assert Draft202012Validator(formats['card_schema']).is_valid(value)
     assert response_cards.prepare_cards([value], receipt({'reminder_offset_seconds': -720}))[0]['blocks'][0]['items'][0]['value'] == '提前12分钟'
 
 

@@ -6,6 +6,7 @@ declared before parameterised ones. Every route scopes by the authenticated user
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
@@ -128,6 +129,40 @@ async def get_intake_result(
     if (row.context_json or {}).get('caller_processed'):
         await run_service.refresh_run(db, client, user=user, row=row)
     return await matters.get_intake_result(db, user, local_run_id)
+
+
+class HistoryMessageRead(BaseModel):
+    source_run_id: str
+    message: str
+
+
+@router.get("/conversation-history/{source_run_id}/original-message", response_model=HistoryMessageRead,
+            operation_id="read_history_message", summary="按历史来源编号读取用户当时的完整原话",
+            description="摘要不足时传入本次历史中的source_run_id。历史原话仅供参考，不能代替本次授权。",
+            openapi_extra={"x-assistant": {"effect": "read"}})
+async def read_history_message(source_run_id: str, request: Request, db: DatabaseSession,
+                               user: CurrentUser) -> dict:
+    """Read the owner's message; an Agent may expand only history supplied to this execution."""
+    error = NotFoundError("history_message_not_found", "找不到这段历史对话。")
+    if run_id := request.scope.get("assistant_execution_run_id"):
+        task = await operation_intake.get_conversation_run(db, user.user_id, run_id)
+        if task is None:
+            raise error
+        try:
+            sent = json.loads(task.request_text)
+        except (TypeError, ValueError):
+            raise error from None
+        selected = [*(sent.get("history") or []), sent.get("pending_reply") or {}] if isinstance(sent, dict) else []
+        if source_run_id not in {entry.get("source_run_id") for entry in selected}:
+            raise error
+    row = await operation_intake.get_conversation_run(db, user.user_id, source_run_id)
+    if row is None:
+        raise error
+    context = row.context_json or {}
+    original = context.get("text") or (context.get("api_flow") or {}).get("text")
+    if not original:
+        raise error
+    return {"source_run_id": source_run_id, "message": original}
 
 
 @router.post("/matters/intake/{local_run_id}/dismiss-reply", status_code=204)

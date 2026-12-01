@@ -107,7 +107,10 @@ async def test_resolver_then_business_call_reuses_run_and_definitions(harness):
     assert result['result']['data']['todo']['title'] == '索引验证待办'
     assert result['result']['step'] == 2
     another = json.loads(json.dumps(create))
-    another['call']['body'].update(title='第二条不同待办', idempotency_key='index-second-todo')
+    saved = result['result']['data']
+    another['call']['body'].update(title='第二条不同待办', idempotency_key='index-second-todo',
+                                  matter_id=saved['matter']['matter_id'],
+                                  expected_matter_version=saved['matter']['version'])
     assert (await deliver(h, another, 'second-create'))['execution_status'] == 'succeeded'
     final = await deliver(h, {'decision': 'answer', 'answer': '已保存索引验证待办。'}, 'final-answer')
     assert final['disposition'] == 'complete'
@@ -206,3 +209,42 @@ async def test_resolver_rejects_unpublished_uris_without_fetching(harness, uri):
     assert response['error']['code'] == 'operation_uri_invalid'
     async with h.app.state.session_factory() as db:
         assert await db.scalar(select(func.count()).select_from(MatterTodo)) == 0
+
+
+async def test_card_format_is_loaded_with_optional_operations_in_one_lookup(harness):
+    """The same Agent may fetch the exact validator schema, compose a card, and omit repeat lookups."""
+    from assistant_api.services.response_cards import presentation_schema
+
+    h = harness
+    catalog = OperationCatalog(h.app)
+    context = model_context(index_flow(), catalog)
+    assert 'card_schema' not in context
+    card_uri = context['operation_index']['card_format']['uri']
+    await index_run(h)
+    lookup = {'decision': 'call', 'call': {'operation_id': 'resolve_operation_definitions',
+                'body': {'uris': [card_uri, catalog.operations['create_todo'].uri]}}}
+    response = await deliver(h, lookup, 'card-definitions')
+    assert response['execution_status'] == 'succeeded'
+    data = response['result']['data']
+    assert data['card_schema'] == presentation_schema()
+    assert [op['operation_id'] for op in data['api_operations']] == ['create_todo']
+    again = await deliver(h, lookup, 'repeated-card-definition')
+    assert card_uri in again['result']['data']['already_loaded']
+    assert 'card_schema' not in again['result']['data']
+    final = {'decision': 'answer', 'answer': '先参观展馆。', 'cards': [{
+        'kind': 'plan', 'title': '周末行程', 'blocks': [{'type': 'timeline', 'items': [
+            {'title': '参观展馆', 'time': '上午十点', 'category': '游览'}]}]}]}
+    assert (await deliver(h, final, 'card-final'))['disposition'] == 'complete'
+
+
+async def test_task_clock_does_not_break_static_instructions_or_catalog_prefix(harness):
+    """Different local dates retain the same clock rules, safety guidance and preloaded definitions."""
+    catalog = OperationCatalog(harness.app)
+    a = model_context(index_flow(), catalog)
+    b = model_context({**index_flow(), 'now': '2036-04-15T23:15:00+00:00', 'text': '另一项任务'}, catalog)
+    assert list(a)[:4] == ['operation_index', 'api_operations', 'components', 'decision_schema']
+    assert list(a)[-1] == 'current_message'
+    assert a['local_year'] == 2035 and b['local_now'] == '2036-04-16T07:15:00+08:00'
+    instructions = workflow_configuration(a)['application_protocol_instructions']
+    assert instructions == workflow_configuration(b)['application_protocol_instructions']
+    assert '次年' in instructions and '跨年' not in b['current_message']['text']

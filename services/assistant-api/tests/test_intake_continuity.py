@@ -215,7 +215,8 @@ async def test_schedule_definitions_are_ready_in_initial_chat(harness):
     context = operation_intake.model_context(
         {"text": "明天开会", "now": "2035-05-10T00:00:00+00:00", "timezone": "Asia/Shanghai",
          "history": [], "receipts": [], "step": 0, "trigger_source": "chat"}, catalog)
-    definitions, schemas = supplied_definitions(context, [])
+    definitions, schemas, card_schema = supplied_definitions(context, [])
+    assert card_schema is None
     assert set(definitions) == {"resolve_operation_definitions", "list_schedules", "create_schedule"}
     assert all(definition_matches(catalog.operations[oid], definitions, schemas)
                for oid in ("list_schedules", "create_schedule"))
@@ -271,3 +272,77 @@ async def test_reply_and_capture_migrations_roll_back_together(tmp_path, monkeyp
         assert set(columns).isdisjoint(row[1] for row in db.execute("PRAGMA table_info(nexus_runs)"))
         assert not db.execute("SELECT 1 FROM schema_migrations WHERE version IN (?, ?)", (
             migrate_sqlite.INTAKE_REPLY_VERSION, migrate_sqlite.CAPTURE_VERSION)).fetchone()
+
+
+async def test_model_history_excludes_filler_and_can_expand_owned_long_message(harness):
+    """Unrelated prices must not match “多少”; a long trip has one excerpt and an owned original."""
+    import json
+    from assistant_api.services.api_operations import OperationCatalog
+
+    h = harness
+    trip = "春节海边之旅：2月3日 从南站出发。\n" + "上午自由安排。"*180 + "2月6日 从东部机场返程。"
+    trip_id = await saved_run(h, "trip-long", trip, minutes=45)
+    price_id = await saved_run(h, "price", "请问现在酒店大概多少钱？", minutes=40)
+    async with h.app.state.session_factory() as db:
+        user = SimpleNamespace(user_id=h.user_a)
+        assert not await operation_intake.message_history(db, user, "请问现在上下文大概有多少字？", None)
+        history = await operation_intake.message_history(db, user, "春节海边之旅", None)
+    assert [entry["source_run_id"] for entry in history] == [trip_id]
+    entry = history[0]
+    assert not {"message", "answer"} & entry.keys()
+    excerpt = entry["messages"][0]["text"]
+    assert entry["message_is_excerpt"] and len(excerpt) < 300
+    assert all(term in excerpt for term in ("春节海边", "2月3日", "南站", "2月6日", "东部机场"))
+    assert entry["messages"][1] == {"origin": "assistant", "text": "已处理"}
+    op = OperationCatalog(h.app).operations[entry["read_full_message_with"]]
+    url = op.path.replace("{source_run_id}", trip_id)
+    assert (await h.client.get(url, headers=auth(h.token_a))).json()["message"] == trip
+    assert (await h.client.get(url, headers=auth(h.token_b))).status_code == 404
+
+    from assistant_api.services.api_operations import OperationCall, execute_call
+
+    task_id = await saved_run(h, "read-trip", json.dumps({"history": history}))
+    for source_id, expected_status in ((trip_id, 200), (price_id, 404)):
+        receipt = await execute_call(h.app, "", op, OperationCall(operation_id=op.operation_id,
+                                     path_parameters={"source_run_id": source_id}), "unit-read",
+                                     execution_user_id=h.user_a, execution_run_id=task_id)
+        assert receipt["http_status"] == expected_status
+        if expected_status == 200:
+            assert receipt["data"]["message"] == trip
+
+
+async def test_model_budget_keeps_relative_change_parent_receipts_and_definitions(harness, monkeypatch):
+    """A full window evicts whole lower-priority turns without touching protected instructions."""
+    import json
+    from assistant_api.services import intake_history
+    from assistant_api.services.api_operations import OperationCatalog
+
+    h = harness
+    receipt = {"receipt_id": "create-step", "operation_id": "create_schedule", "status": "succeeded",
+               "business_receipts": [{"receipt_id": "create-step", "record_id": "sch-101",
+                                      "label": "日程已保存", "title": "开会", "at": "10:00"}],
+               "data": {"schedule_id": "sch-101", "title": "开会", "starts_at": "10:00"}}
+    old = await saved_run(h, "lower-priority", "两小时的园艺课", minutes=65)
+    meeting = await saved_run(h, "meeting", "明天十点开会", receipts=[receipt])
+    async with h.app.state.session_factory() as db:
+        ranks = []
+        history = await operation_intake.message_history(db, SimpleNamespace(user_id=h.user_a),
+                                                        "往后推两小时", None, source_priority=ranks)
+    assert ranks == [meeting, old]
+    flow = {"text": "往后推两小时", "now": "2035-05-10T00:00:00+00:00", "timezone": "Asia/Shanghai",
+            "history": history, "receipts": [], "step": 0, "history_source_priority": ranks}
+    ctx = operation_intake.model_context(flow, OperationCatalog(h.app))
+    ctx.update(caller_processed=True, api_flow=flow)
+    ctx["caller_workflow"] = operation_intake.workflow_configuration(ctx)
+    monkeypatch.setattr(intake_history, "TASK_INPUT_CHARACTER_BUDGET", 1)
+    sent = json.loads(matter_plan.prepare_input(ctx))
+    assert [e["source_run_id"] for e in sent["history"]] == [meeting]
+    assert sent["history"][0]["messages"] == [{"origin": "user", "text": "明天十点开会"},
+                                               {"origin": "assistant", "text": "已处理"}]
+    assert sent["history"][0]["references"] == [receipt]
+    assert sent["current_message"]["text"] == flow["text"] and "text" not in sent
+    for key in ("operation_index", "api_operations", "components", "decision_schema"):
+        assert sent[key] == ctx[key]
+    assert list(sent)[0] == "operation_index" and list(sent)[-1] == "current_message"
+    rules = ctx["caller_workflow"]["application_protocol_instructions"]
+    assert "先按回执的实际编号读取原记录及当前版本" in rules

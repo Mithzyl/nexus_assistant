@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from assistant_api.core.errors import ConflictError, ForbiddenError, NotFoundError
 from assistant_api.models import AgentResponseReceipt, DisplayCard, MatterDraft, NexusRun, User
-from assistant_api.services.api_operations import OperationCall, OperationCatalog, OperationDecision, execute_call, resolve_result_references
+from assistant_api.services.api_operations import CARD_SCHEMA_URI, OperationCall, OperationCatalog, OperationDecision, execute_call, resolve_result_references
 from assistant_api.services import intake_attachments, response_cards
 from assistant_api.services.business_receipts import saved_entries
 
@@ -156,7 +156,7 @@ def validation_feedback(error, stage):
         message = 'JSON 或结果引用嵌套过深，请减少层级。'
     else:
         message = str(error)[:700]
-    suffix = ('旧卡使用 title 和 blocks，区块 type 为 text、fields、image 或 timeline；'
+    suffix = ('可通过 resolve_operation_definitions 读取 operation_index.card_format.uri。内联卡使用 title 和 blocks，区块 type 为 text、fields、image 或 timeline；'
               '本次已保存的分段路线卡只填 card_id。'
               'result 卡片的业务字段使用真实成功结果引用，未保存不得展示为已完成。'
               if stage == 'cards' else
@@ -190,6 +190,7 @@ def supplied_definitions(context, receipts):
     results to the same Agent before continuing; no other Run's records qualify.
     Later returned definitions/components supersede the same names in older messages.
     """
+    card_schema = context.get('card_schema')
     definitions = {item['operation_id']: item for item in context.get('api_operations', [])}
     schemas = dict((context.get('components') or {}).get('schemas', {}))
     for receipt in receipts:
@@ -199,13 +200,15 @@ def supplied_definitions(context, receipts):
         result = response.get('result') or {}
         if result.get('operation_id') == 'resolve_operation_definitions':
             data = result.get('data') or {}
+            if 'card_schema' in data:
+                card_schema = data['card_schema']
         elif result.get('operation_id') == 'search':
             data = result
         else:
             continue
         definitions.update({item['operation_id']: item for item in data.get('api_operations', [])})
         schemas.update((data.get('components') or {}).get('schemas', {}))
-    return definitions, schemas
+    return definitions, schemas, card_schema
 
 
 def definition_matches(operation, definitions, schemas):
@@ -322,7 +325,7 @@ async def process_response(db, app, payload):
         prior = list(await db.scalars(select(AgentResponseReceipt).where(
             AgentResponseReceipt.local_run_id == root.local_run_id,
             AgentResponseReceipt.status == 'completed').order_by(AgentResponseReceipt.created_at, AgentResponseReceipt.execution_id)))
-        definitions, supplied_schemas = supplied_definitions(old, prior)
+        definitions, supplied_schemas, supplied_card_schema = supplied_definitions(old, prior)
         indexed = flow.get('catalog_mode') == 'indexed'
         if (indexed and proposed_call.operation_id not in definitions) or (
                 not indexed and proposed_call.operation_id not in flow['offered_operations']):
@@ -407,6 +410,10 @@ async def process_response(db, app, payload):
         unchanged = {item['operation_id'] for item in loaded
                      if definition_matches(catalog.operations[item['operation_id']], definitions, supplied_schemas)}
         data['already_loaded'] = [item['uri'] for item in loaded if item['operation_id'] in unchanged]
+        if 'card_schema' in data and data['card_schema'] == supplied_card_schema:
+            data.pop('card_schema')
+            data.pop('card_examples', None)
+            data['already_loaded'].append(CARD_SCHEMA_URI)
         data['updated_uris'] = [item['uri'] for item in loaded
                                if item['operation_id'] in definitions and item['operation_id'] not in unchanged]
         data['api_operations'] = [item for item in loaded if item['operation_id'] not in unchanged]
@@ -443,7 +450,11 @@ async def process_response(db, app, payload):
                 flow['attachment_draft'] = jsonable_encoder(flow['attachment_draft'])
     result_step = flow['step']
     flow.setdefault('results', {})[str(result_step)] = {**copy.deepcopy(business), 'receipt_id': identity}
-    flow['visible_result'] = business
+    # Format lookups are not business objects and must not replace the latest
+    # business result used for inline card bindings or returned to the client.
+    if not (operation.operation_id == 'resolve_operation_definitions'
+            and CARD_SCHEMA_URI in (actual.body or {}).get('uris', [])):
+        flow['visible_result'] = business
     flow['step'] += 1
     if business['status'] == 'succeeded' and isinstance(business.get('data'), (dict, list)):
         if operation.operation_id in {'save_business_memory_fact','mutate_business_memory'}:
