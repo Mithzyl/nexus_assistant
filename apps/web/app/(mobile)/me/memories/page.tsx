@@ -2,11 +2,11 @@
 
 import { useRef, useState } from "react";
 import Link from "next/link";
-import { Brain, Pencil, Trash2 } from "lucide-react";
+import { Brain, Pencil, Plus, Trash2 } from "lucide-react";
 
 import { MemoryManagement } from "@/components/mobile/memory-management";
 import { useAuth, useDemo } from "@/components/mobile/providers";
-import { ConfirmDialog, LoginRequired, PageShell, SwitchRow } from "@/components/mobile/ui";
+import { ConfirmDialog, LoadingCard, LoginRequired, PageShell, SwitchRow } from "@/components/mobile/ui";
 
 /** Keep demo memories separate from authenticated Assistant-owned memory management. */
 export default function MemoriesPage() {
@@ -15,8 +15,19 @@ export default function MemoriesPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [createRequest, setCreateRequest] = useState(0);
   const touchX = useRef<number | null>(null);
   const enabledCount = demo.memories.filter((memory) => memory.enabled).length;
+
+  if (!demo.enabled && state === "loading") {
+    return (
+      <PageShell title="个人记忆" fallbackHref="/me">
+        <div role="status">
+          <LoadingCard label="正在确认登录状态…" />
+        </div>
+      </PageShell>
+    );
+  }
 
   if (!demo.enabled && state === "anonymous") {
     return (
@@ -29,17 +40,29 @@ export default function MemoriesPage() {
   return (
     <PageShell
       title="个人记忆"
-      subtitle="管理个人记忆和助手的使用偏好。"
+      subtitle={demo.enabled ? "演示模式：管理本地示例记忆。" : undefined}
+      fallbackHref="/me"
       action={
-        <Link href={demo.enabled ? "/me/lesson" : "#new-memory"} className="page-bar__action">
-          记一条
-        </Link>
+        demo.enabled ? (
+          <Link href="/me/lesson" className="btn btn--primary btn--small memory-bar-action">
+            <Plus size={15} strokeWidth={2} aria-hidden="true" />
+            记一条
+          </Link>
+        ) : (
+          <button
+            type="button"
+            className="btn btn--primary btn--small memory-bar-action"
+            disabled={state === "loading"}
+            onClick={() => setCreateRequest((count) => count + 1)}
+          >
+            <Plus size={15} strokeWidth={2} aria-hidden="true" />
+            记一条
+          </button>
+        )
       }
     >
       {!demo.enabled ? (
-        <>
-          <MemoryManagement />
-        </>
+        <MemoryManagement createRequest={createRequest} />
       ) : (
         <>
           <div className="card card--mist">

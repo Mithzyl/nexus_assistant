@@ -5,6 +5,7 @@ import { Sparkles } from "lucide-react";
 
 import { ApiError, apiRequest, pa } from "@/lib/mobile/api";
 import { newOperationKey } from "@/lib/mobile/matters-api";
+import { MemoryCandidateReview } from "./memory-candidate-review";
 import { MemoryHistory } from "./memory-history";
 
 interface MemoryOperationReceipt {
@@ -12,6 +13,7 @@ interface MemoryOperationReceipt {
   status: "awaiting_answer" | "ready" | "succeeded" | "failed" | "cancelled";
   result: { entry_id?: string; applied_version?: number; status?: string } | null;
   can_undo?: boolean;
+  candidate_review?: { entry_id: string; version: number; text: string } | null;
 }
 
 const statusText: Record<MemoryOperationReceipt["status"], string> = {
@@ -96,7 +98,8 @@ export function MemoryWriteReceipts({ operationId }: { operationId: string }) {
 
   const entryId = receipt?.status === "succeeded" ? receipt.result?.entry_id : undefined;
   const pending = receipt?.status === "awaiting_answer" || receipt?.status === "ready";
-  const summary = receipt?.status === "succeeded" && receipt.result?.status === "candidate"
+  const review = receipt?.candidate_review;
+  const summary = review || (receipt?.candidate_review === undefined && receipt?.status === "succeeded" && receipt.result?.status === "candidate")
     ? "记忆待确认"
     : receipt ? statusText[receipt.status] : "正在查询记忆处理状态";
 
@@ -106,6 +109,14 @@ export function MemoryWriteReceipts({ operationId }: { operationId: string }) {
         <Sparkles size={12} strokeWidth={1.5} aria-hidden="true" />
         {notice || (error && !receipt ? error : summary)}
       </span>
+      {review ? <div className="m-stack-10">
+        <p>{review.text}</p>
+        <MemoryCandidateReview entryId={review.entry_id} version={review.version} onReviewed={(choice) => {
+          setNotice(choice === "confirm" ? "已记住。" : choice === "forget" ? "已拒绝。" : "记忆已有变化，请查看最新内容。");
+          setReceipt(null);
+          setRefresh(value => value + 1);
+        }} />
+      </div> : null}
       {receipt?.can_undo && !notice ? (
         <button type="button" className="ask-memory__link" disabled={busy} onClick={() => void undo()}>
           {busy ? "撤销中…" : "撤销"}
