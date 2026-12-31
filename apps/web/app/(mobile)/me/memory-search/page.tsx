@@ -11,6 +11,7 @@ import { useAuth } from "@/components/mobile/providers";
 import { LoginLink, EmptyState, PageShell, Pill } from "@/components/mobile/ui";
 import { PrimaryButton } from "@/components/mobile/buttons";
 
+/** Show the owner's saved text and review state without exposing internal fields or implying automatic use. */
 export default function MemorySearchPage() {
   const { state } = useAuth();
   const signedIn = state === "signedIn";
@@ -60,7 +61,7 @@ export default function MemorySearchPage() {
   return (
     <PageShell
       title="搜记忆"
-      subtitle="检索当前账号下的个人记忆，待确认内容会单独标记。"
+      subtitle="查找已保存和待确认的记忆。"
     >
       {!signedIn && state !== "loading" ? (
         <EmptyState title="登录生活助手" body="跨设备检索你的个人记忆。">
@@ -109,19 +110,13 @@ export default function MemorySearchPage() {
                   <div className="card" key={hit.memory_id}>
                     <div className="flex items-center gap-8" style={{ flexWrap: "wrap" }}>
                       <Pill tone="fog">{({place:"地点",commute_preference:"通勤",time_preference:"时间",experience:"经历"} as Record<string,string>)[hit.memory_type ?? ""] || "记忆"}</Pill>
-                      <Pill tone="fog">{hit.status === "active" ? "正在用" : hit.status === "candidate" ? "待确认" : hit.status === "forgotten" ? "已忘掉" : "记忆"}</Pill>
-
+                      {hit.status === "candidate" ? <Pill tone="amber">待确认</Pill> : null}
+                      {hit.status === "active" ? <Pill tone="fog">已保存</Pill> : null}
+                      {hit.status === "forgotten" ? <Pill tone="neutral">已忘掉</Pill> : null}
                     </div>
-                    <p className="body-text mt-8" style={{ marginBottom: 0 }}>
+                    <p className="body-text mt-8" style={{ marginBottom: 0, overflowWrap: "anywhere" }}>
                       {hit.content}
                     </p>
-                    {hit.source_reference || hit.app_data || typeof hit.score === "number" ? (
-                      <details className="mt-8"><summary>查看详情</summary>
-                        {hit.source_reference ? <p className="caption">来源：{hit.source_reference}</p> : null}
-                        {typeof hit.score === "number" ? <p className="caption">相关度 {hit.score.toFixed(2)}</p> : null}
-                        {hit.app_data ? <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(hit.app_data.fields, null, 2)}</pre> : null}
-                      </details>
-                    ) : null}
                   </div>
                 ))}
               </div>

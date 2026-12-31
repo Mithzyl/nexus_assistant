@@ -64,6 +64,7 @@ function Row({
   );
 }
 
+/** Link account preferences and background analysis to the same owner-only settings page. */
 export default function MePage() {
   const router = useRouter();
   const { state, user, expiresAt, error, renewing, renewMessage, logout, renew } = useAuth();
@@ -219,7 +220,7 @@ export default function MePage() {
             href="/me/memories"
             icon={<Brain size={14} strokeWidth={1.5} />}
             title="个人记忆"
-            detail="查看已保存的记忆与待确认内容"
+            detail="确认偏好，设置「后台分析新对话」"
           />
           <Row
             href="/me/lesson"

@@ -3327,6 +3327,12 @@ details.commute-conclusion__meta { display: block; }
   gap: 14px;
 }
 
+.memory-settings + .memory-settings {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--m-line);
+}
+
 .memory-settings__info {
   flex: 1;
   min-width: 0;

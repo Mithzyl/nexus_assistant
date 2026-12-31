@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import type { IntakePendingContext } from "@/lib/mobile/api";
+import type { IntakePendingContext, WorkflowError } from "@/lib/mobile/api";
 
 /** Display confirmed writes even if a later operation is uncertain; allow editing only after a known non-write. */
-export function IntakeFailureActions({ context, onEdit, onCheck, details }: {
+export function IntakeFailureActions({ context, error, onEdit, onCheck, details }: {
   context?: IntakePendingContext | null;
+  error?: WorkflowError | null;
   onEdit?: () => void;
   onCheck?: () => void;
   details?: ReactNode;
@@ -16,6 +17,8 @@ export function IntakeFailureActions({ context, onEdit, onCheck, details }: {
     uncertain: "暂时不确定有没有保存成功",
   }[state];
   return <>
+    {error?.error_code === "model_context_window_exceeded" &&
+      <p className="ask-failure__body">{error.public_message}</p>}
     <p className="ask-failure__body">{!hasVerifiedList && state === "applied" && context?.applied_receipts?.length
       ? `已经替你存好了：${context.applied_receipts.map((receipt) => receipt.summary).join("；")}`
       : message}</p>

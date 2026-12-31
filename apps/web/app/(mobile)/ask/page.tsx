@@ -304,7 +304,7 @@ export default function AskPage() {
   return <AccountAskPage key={user?.user_id ?? "guest"} />;
 }
 
-/** Restore only the signed-in account's cached history on mount. */
+/** Restore this account's history and show actionable input limits alongside any verified writes. */
 function AccountAskPage() {
   const { state, user, renewing, renewMessage } = useAuth();
   const accountId = user?.user_id ?? null;
@@ -539,9 +539,9 @@ function AccountAskPage() {
               setLinkedReply(null);
               requestTodayRefresh();
             } else {
-              setOperationFailure(result.outcome === "unknown"
+              setOperationFailure(result.error?.public_message ?? (result.outcome === "unknown"
                 ? "暂未确认保存结果。原文还在，可以查看原结果。"
-                : "这次处理未完成，原文还在。");
+                : "这次处理未完成，原文还在。"));
             }
             setServerIntakeResults((items) => [
               result, ...items.filter((item) => item.local_run_id !== result.local_run_id),
@@ -1051,7 +1051,7 @@ function AccountAskPage() {
                   {isFailure ? (
                     <div className="ask-failure">
                       <p className="ask-failure__title">{isFollowUp ? "这次跟进没处理完" : "这次没处理完"}</p>
-                      <IntakeFailureActions context={pendingContext} onEdit={isFollowUp || (draft.trim() && draft !== question) ? undefined : () => {
+                      <IntakeFailureActions context={pendingContext} error={serverItem ? item.error : null} onEdit={isFollowUp || (draft.trim() && draft !== question) ? undefined : () => {
                         setDraft(question);
                         inputRef.current?.focus();
                       }} onCheck={serverItem ? () => void recoverResult(item.local_run_id) : undefined} details={
@@ -1247,7 +1247,9 @@ function AccountAskPage() {
       {operationFailure && trackedResult?.outcome !== "processing" && !(recoveryRunId && serverIntakeResults.some((row) => row.local_run_id === recoveryRunId && ["failed", "unknown"].includes(row.outcome))) ? (
         <div className="composer-operation composer-operation--amber" role="alert">
           <strong>
-            {operationFailure.includes("正在核实") ? "正在核实结果" : "还没确认有没有保存好"}
+            {streamFailureContext?.write_state && streamFailureContext.write_state !== "uncertain"
+              ? "这次没处理完"
+              : operationFailure.includes("正在核实") ? "正在核实结果" : "还没确认有没有保存好"}
           </strong>
           <p>{operationFailure}</p>
           {streamFailureContext?.business_receipts?.length ? <ApiOperationCard context={streamFailureContext} /> : null}

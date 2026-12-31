@@ -82,6 +82,16 @@ test("failed final answers only offer editing after confirmed non-write", () => 
   }
 });
 
+test("known window failure shows how to edit without hiding existing writes", () => {
+  const { IntakeFailureActions } = loadTypeScriptModule(new URL("../components/mobile/intake-failure-actions.tsx", import.meta.url));
+  const error = {error_code: "model_context_window_exceeded", public_message: "资料太长了，请缩短内容或分开提问。"};
+  const html = renderToStaticMarkup(createElement(IntakeFailureActions, {
+    context: {write_state: "applied", applied_receipts: [{summary: "已创建会议"}]}, error
+  }));
+  assert.match(html, /分开提问/);
+  assert.match(html, /已创建会议/);
+});
+
 /** Render route text and its default icon when a saved measurement lacks geometry. */
 test("route without shape or picture is readable with no map action", () => {
   const card = {

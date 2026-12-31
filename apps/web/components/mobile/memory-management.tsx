@@ -33,10 +33,12 @@ interface Page {
 interface Settings {
   enabled: boolean;
   version: number;
+  conversation_analysis?: { enabled: boolean; version: number; available: boolean };
 }
 
 interface Result {
   entry_id?: string;
+  enabled?: boolean;
   version: number;
   applied_version?: number;
   status?: string;
@@ -101,13 +103,14 @@ function clearNewMemoryHash() {
   }
 }
 
-function statusMeta(status: string): { label: string; tone: "green" | "amber" | "neutral" } {
-  if (status === "active") return { label: "正在用", tone: "green" };
+/** A confirmed preference stays saved while the owner has turned off automatic use. */
+function statusMeta(status: string, enabled?: boolean): { label: string; tone: "green" | "amber" | "neutral" } {
+  if (status === "active") return enabled ? { label: "正在用", tone: "green" } : { label: "已保存", tone: "neutral" };
   if (status === "candidate") return { label: "待确认", tone: "amber" };
-  return { label: "已忘掉", tone: "neutral" };
+  return { label: status === "forgotten" ? "已忘掉" : "记忆", tone: "neutral" };
 }
 
-/** Manage Assistant-owned memories, preserving original authorship and exact-version undo. */
+/** Manage personal memories and optional new-chat analysis with independent owner settings. */
 export function MemoryManagement({ createRequest = 0 }: { createRequest?: number }) {
   const [pendingAction, setPendingAction] = useState<{
     title: string;
@@ -275,7 +278,23 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
     setComposerOpen(true);
   }
 
-  /** Retry identical commands with the same key; conflicts require fresh user review. */
+  /** Keep the owner's confirmed choice even if refreshing the list fails, without replaying an older revision. */
+  function applySettingReceipt(action: unknown, { enabled, version }: Result) {
+    if (typeof enabled !== "boolean" || !Number.isInteger(version)) return;
+    setSettings((current) => {
+      if (!current) return current;
+      if (action === "settings" && version >= current.version) {
+        return { ...current, enabled, version };
+      }
+      const analysis = current.conversation_analysis;
+      if (action === "conversation_analysis" && analysis && version >= analysis.version) {
+        return { ...current, conversation_analysis: { ...analysis, enabled, version } };
+      }
+      return current;
+    });
+  }
+
+  /** Keep the request key across retries and use the server's receipt before reloading either switch. */
   async function mutate(body: Record<string, unknown>) {
     if (locked.current) return;
     locked.current = true;
@@ -294,6 +313,7 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
         body: { ...body, key: operation.current.key },
       });
       operation.current = null;
+      applySettingReceipt(body.action, result);
       setUndo(
         result.entry_id && result.applied_version === result.version && body.action !== "undo"
           ? result
@@ -306,7 +326,7 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
             ? "已删除这条记忆"
             : body.action === "undo"
               ? "已撤销"
-              : body.action === "settings"
+              : body.action === "settings" || body.action === "conversation_analysis"
                 ? "记忆设置已更新。"
                 : "已保存。",
       );
@@ -390,6 +410,7 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
     });
   }
 
+  const analysis = settings?.conversation_analysis;
   const canPaginatePrev = offset > 0;
   const canPaginateNext = page !== null && page.next_offset !== null;
   const showPagination = page !== null && page.items.length > 0 && (canPaginatePrev || canPaginateNext);
@@ -399,40 +420,86 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
       {historyId ? <MemoryHistory key={historyId} entryId={historyId} onClose={() => setHistoryId(null)} /> : null}
 
       {settings ? (
-        <section className="card card--tight memory-settings" aria-label="个人记忆设置">
-          <div className="memory-settings__info">
-            <div className="memory-settings__head">
-              <p id="memory-setting-title" className="memory-settings__title">助手参考记忆</p>
-              <Pill tone={settings.enabled ? "green" : "neutral"}>
-                {settings.enabled ? "已开启" : "已关闭"}
-              </Pill>
+        <section className="card card--tight" aria-label="个人记忆设置">
+          <div className="memory-settings">
+            <div className="memory-settings__info">
+              <div className="memory-settings__head">
+                <p id="memory-setting-title" className="memory-settings__title">助手参考记忆</p>
+                <Pill tone={settings.enabled ? "green" : "neutral"}>
+                  {settings.enabled ? "已开启" : "已关闭"}
+                </Pill>
+              </div>
+              <p className="memory-settings__desc">
+                {settings.enabled
+                  ? "助手会参考你确认过的偏好。"
+                  : "记忆仍会保留，助手暂不参考。"}
+              </p>
             </div>
-            <p className="memory-settings__desc">
-              {settings.enabled
-                ? "开启后，助手会参考这些习惯来安排日程。"
-                : "已关闭，已保存的记忆会保留，不再用于参考。"}
-            </p>
+            <button
+              type="button"
+              role="switch"
+              className="switch"
+              aria-checked={settings.enabled}
+              aria-label={settings.enabled ? "关闭记忆" : "开启记忆"}
+              disabled={busy || loading}
+              onClick={() =>
+                setPendingAction({
+                  title: settings.enabled ? "关闭记忆？" : "开启记忆？",
+                  body: settings.enabled ? "已保存的记忆会保留。" : "开启后，助手可以参考记忆。",
+                  label: settings.enabled ? "关闭记忆" : "开启记忆",
+                  action: {
+                    action: "settings",
+                    enabled: !settings.enabled,
+                    expected_version: settings.version,
+                  },
+                })
+              }
+            />
           </div>
-          <button
-            type="button"
-            role="switch"
-            className="switch"
-            aria-checked={settings.enabled}
-            aria-label={settings.enabled ? "关闭记忆" : "开启记忆"}
-            disabled={busy || loading}
-            onClick={() =>
-              setPendingAction({
-                title: settings.enabled ? "关闭记忆？" : "开启记忆？",
-                body: settings.enabled ? "已保存的记忆会保留。" : "开启后，助手可以参考记忆。",
-                label: settings.enabled ? "关闭记忆" : "开启记忆",
-                action: {
-                  action: "settings",
-                  enabled: !settings.enabled,
-                  expected_version: settings.version,
-                },
-              })
-            }
-          />
+          {analysis ? (
+            <div className="memory-settings">
+              <div className="memory-settings__info">
+                <div className="memory-settings__head">
+                  <p className="memory-settings__title">后台分析新对话</p>
+                  {!analysis.available ? <Pill tone="neutral">服务尚未启用</Pill> : null}
+                </div>
+                <p id="analysis-setting-description" className="memory-settings__desc">
+                  {!analysis.enabled
+                    ? "已关闭。重新开启也不会补看之前的对话。"
+                    : !analysis.available
+                      ? "服务启用后，只整理新对话。你可以提前关闭。"
+                      : settings.enabled
+                        ? "只整理开启后发来的新对话，发现的偏好由你确认。"
+                        : "只整理新对话中的话题，不提取个人偏好。"}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className="switch"
+                aria-checked={analysis.enabled}
+                aria-label={analysis.enabled ? "关闭后台分析新对话" : "开启后台分析新对话"}
+                aria-describedby="analysis-setting-description"
+                disabled={busy || loading}
+                onClick={() =>
+                  setPendingAction({
+                    title: analysis.enabled ? "关闭后台分析新对话？" : "开启后台分析新对话？",
+                    body: analysis.enabled
+                      ? "未整理完的对话会跳过，已有的话题和记忆会保留。"
+                      : analysis.available
+                        ? "助手只会把开启后发来的新对话交给模型整理。"
+                        : "服务启用后，助手只把新对话交给模型整理。",
+                    label: analysis.enabled ? "关闭分析" : "开启分析",
+                    action: {
+                      action: "conversation_analysis",
+                      enabled: !analysis.enabled,
+                      expected_version: analysis.version,
+                    },
+                  })
+                }
+              />
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -521,7 +588,7 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
           offset === 0 ? (
             <EmptyState
               title="还没有个人记忆"
-              body="记下常用地点、作息或偏好，助手会在需要时参考。"
+              body="可以先记下常用地点、作息或出行偏好。"
             >
               <button
                 type="button"
@@ -561,9 +628,9 @@ export function MemoryManagement({ createRequest = 0 }: { createRequest?: number
           <>
             <div className="memory-list">
               {page.items.map((entry) => {
-                const status = statusMeta(entry.status);
+                const status = statusMeta(entry.status, settings?.enabled);
                 const typeTag = entry.typed_data?.memory_type
-                  ? kindLabels[entry.typed_data.memory_type] ?? entry.typed_data.memory_type
+                  ? kindLabels[entry.typed_data.memory_type]
                   : null;
                 return (
                   <article key={entry.entry_id} className="card card--tight memory-item">
