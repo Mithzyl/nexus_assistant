@@ -16,12 +16,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from assistant_api.core.observability import HTTP_METHODS, SAFE_CODES
-from assistant_api.operations_monitor import BUSINESS_COUNTS, QUEUES, STATUSES
+from assistant_api.operations_monitor import (
+    BUSINESS_COUNTS, MAX_ISSUE_TIMES, QUEUES, STATUSES, business_issue_alerts,
+)
 
 EVENTS = {'http_request','operations_snapshot','background_tick_failure','monitor_process_exit'}
 CATEGORIES = {'interface_failure','interface_ok','queue_failure','queue_stalled','database_failure','monitor_failure'}
 ALERT_CODES = {
-    'ready_wait_exceeded','execution_timeout','outcome_unknown','due_without_execution','record_change_unprocessed',
+    'ready_wait_exceeded','execution_timeout','outcome_unknown','action_required','due_without_execution','record_change_unprocessed',
     'heartbeat_missing','heartbeat_stale','heartbeat_clock_skew','required_migration_missing','disk_space_low',
     'database_open_failed','database_busy','database_locked','database_invalid','database_corrupt','database_schema_query_failed',
     'database_read_failed','database_file_unavailable','database_url_invalid','database_backend_unsupported',
@@ -64,6 +66,34 @@ def _number(value):
 def _counts(value, keys):
     """Copy only the named numeric fields."""
     return {key:n for key in sorted(keys) if (n:=_number(_dict(value).get(key))) is not None}
+
+
+def _issue_counts(raw):
+    """Accept only anonymous counts. An invalid histogram cannot prove there were zero new issues."""
+    fields = ("failed", "unknown")
+    counts = {scope: _counts(_dict(raw).get(scope), fields) for scope in ("cumulative", "actionable")}
+    for key in fields:
+        total = counts["cumulative"].get(key)
+        active = counts["actionable"].get(key)
+        if type(total) is not int or type(active) is not int or active > total:
+            return None
+    recent = raw.get("recent")
+    counts["recent"] = None
+    if not isinstance(recent, list) or len(recent) > MAX_ISSUE_TIMES:
+        return counts
+    seen = set()
+    for bucket in recent:
+        if (not isinstance(bucket, list) or len(bucket) != 5
+                or any(type(n) is not int or _number(n) is None for n in bucket)
+                or bucket[0] in seen or bucket[3] > bucket[1] or bucket[4] > bucket[2]):
+            return counts
+        seen.add(bucket[0])
+    for index, kind in enumerate(fields, start=1):
+        if (sum(row[index] for row in recent) > counts["cumulative"][kind]
+                or sum(row[index+2] for row in recent) > counts["actionable"][kind]):
+            return counts
+    counts["recent"] = recent
+    return counts
 
 
 def normalize_event(raw):
@@ -114,8 +144,14 @@ def normalize_event(raw):
             if name in ('worker','scheduler') and _dict(value).get('status') in ('online','stale','missing','clock_skew'):
                 clean['heartbeats'][name]={'status':value['status'],**_counts(value,('age_seconds',))}
         clean['alerts']=[]
+        issues = _issue_counts(raw.get("business_issues")) if clean["queues"] is not None else None
+        if issues is not None:
+            clean["business_issues"] = issues
+            clean["alerts"].extend(business_issue_alerts(issues))
         for alert in raw['alerts'][:32] if isinstance(raw.get('alerts'),list) else ():
             a=_dict(alert)
+            if issues is not None and a.get("category") == "queue_failure":
+                continue
             if a.get('category') not in ('queue_failure','queue_stalled','database_failure') or a.get('code') not in tuple(ALERT_CODES):
                 continue
             clean['alerts'].append({k:a[k] for k in ('category','code','queue','component') if k in a and isinstance(a[k],str)
@@ -167,34 +203,128 @@ def ingest(db, spool: Path, *, limit=2500):
     return accepted
 
 
-def aggregate(events, *, duration, end):
-    """Keep request and snapshot failures distinct; never include request IDs in the model input."""
+def _window_issues(latest, closing, start, end):
+    """Use a single grouped read, excluding runs first reported on or after the end boundary."""
+    if latest is None:
+        return None
+    # Never add multiple polls: one run may be 'unknown' in one and 'failed' in the next.
+    sample = closing if closing is not None and closing["recent"] is not None else latest
+    counts = {scope: sample[scope].copy() for scope in ("cumulative", "actionable")}
+    counts["new"] = None
+    if sample["recent"] is None or (closing is not None and closing["recent"] is None):
+        return counts
+    counts["new"] = {"failed": 0, "unknown": 0}
+    for stamp, failed, unknown, pending_failed, pending_unknown in sample["recent"]:
+        if stamp >= end:
+            counts["cumulative"]["failed"] -= failed
+            counts["cumulative"]["unknown"] -= unknown
+            counts["actionable"]["failed"] -= pending_failed
+            counts["actionable"]["unknown"] -= pending_unknown
+        elif stamp >= start:
+            counts["new"]["failed"] += failed
+            counts["new"]["unknown"] += unknown
+    return counts
+
+
+def aggregate(events, *, duration, end, closing_snapshot=None):
+    """Distinguish HTTP failures, changes in alerts, and business runs across repeated snapshots."""
     statuses, routes, incidents = Counter(), Counter(), Counter()
+    requests = {"total": 0, "failed": 0, "unclassified": 0}
+    latest_issues = None
+    previous_alerts = set()
+    current_alerts = set()
+    observed_alerts = set()
+    database_alert_samples = 0
+    database_samples = 0
     durations=defaultdict(list)
     latest={}
     snapshots=0
     for event in events:
         if event['event']=='http_request':
             code=event.get('status_code')
+            requests["total"] += 1
             if code is not None:
                 statuses[str(code)]+=1
                 routes[event['route']]+=1
                 if 'duration_ms' in event:
                     durations[event['route']].append(event['duration_ms'])
-            if event.get('category')=='interface_failure':
+            if event.get('category')=='interface_failure' or (code is not None and code >= 400):
+                requests["failed"] += 1
                 incidents['interface_failure:'+str(code)]+=1
+            elif code is None or event.get("category") != "interface_ok":
+                requests["unclassified"] += 1
         elif event['event']=='operations_snapshot':
             snapshots+=1
             latest={key:event.get(key) for key in ('queues','database','heartbeats','business_counts','dispatch')}
-            for alert in event['alerts']:
-                incidents[':'.join((alert['category'],alert['code'],alert.get('queue',alert.get('component','')))).rstrip(':')]+=1
+            # A transient read failure does not erase an earlier grouped sample. A
+            # valid closing read is still required to settle the last minute.
+            if event.get("business_issues") is not None:
+                latest_issues = event["business_issues"]
+            signals = _alert_signals(event)
+            incidents.update(signals - previous_alerts)
+            current_alerts = _confirmed_alerts(event, previous_alerts, current_alerts)
+            observed_alerts.update(current_alerts)
+            previous_alerts = signals
+            if _dict(event.get("database")).get("status") in ("readable", "unavailable"):
+                database_samples += 1
+                if (event["database"]["status"] == "unavailable"
+                        or event["database"].get("required_migration_applied") is False
+                        or any(s.startswith("database_failure:") for s in signals)):
+                    database_alert_samples += 1
         else:
             incidents[event.get('category',event['event'])]+=1
+    # A post-boundary poll updates the assessment, never the number of requests or samples
+    # in the reporting interval. Preserve the last in-window observation for diagnosis.
+    closing_issues = None
+    if closing_snapshot is not None:
+        closing_issues = closing_snapshot.get("business_issues")
+        current_alerts = _confirmed_alerts(closing_snapshot, previous_alerts, current_alerts)
+    issues = _window_issues(latest_issues, closing_issues, end-duration, end)
+    if issues is not None and closing_issues is not None and issues["new"] is not None:
+        # Late sampling can see the next window's first failures. Limit only the
+        # saved report to its own runs; the live alert evaluator sees all of them.
+        current_alerts = {key for key in current_alerts if not key.startswith("queue_failure:")}
+        current_alerts.update(_alert_signals({"alerts": business_issue_alerts(issues)}))
+    recovered = {key for key in observed_alerts - current_alerts
+                 if key.startswith(("queue_stalled:", "database_failure:"))}
     return {'window_end_utc':datetime.fromtimestamp(end,UTC).isoformat(),'window_seconds':duration,
+            'business_issues':issues,
+            'http_requests':requests, 'database_alert_samples':database_alert_samples if database_samples else None,
+            'database_samples':database_samples, 'current_alerts':sorted(current_alerts),
+            'recovered_alerts':sorted(recovered), 'current_health':_health_facts(closing_snapshot or latest),
             'http_status_counts':dict(statuses),'route_summary':[
                 {'route':route,'requests':count,'p95_ms':round(sorted(durations[route])[math.ceil(.95*len(durations[route]))-1],2)
                  if durations[route] else None} for route,count in routes.most_common(16)],
             'snapshot_count':snapshots,'latest_snapshot':latest,'incident_counts':dict(incidents)}
+
+
+def _alert_signals(snapshot):
+    """Identify conditions by type, code and affected queue or component, never by user."""
+    return {':'.join((a['category'], a['code'], a.get('queue', a.get('component', '')))).rstrip(':')
+            for a in snapshot.get('alerts', [])}
+
+
+def _confirmed_alerts(snapshot, previous_signals, active):
+    """Apply the same two-poll stall rule to saved alerts and summaries, even during database outages."""
+    signals = _alert_signals(snapshot)
+    confirmed = {key for key in signals
+                 if not key.startswith("queue_stalled:") or key in previous_signals or key in active}
+    if snapshot.get("queues") is None:
+        confirmed.update(key for key in active if key.startswith("queue_"))
+    return confirmed
+
+
+def _health_facts(snapshot):
+    """Separate operational state at assessment from the last sample inside the window."""
+    queues = snapshot.get("queues")
+    return {
+        "database": snapshot.get("database"),
+        "heartbeats": snapshot.get("heartbeats"),
+        "stall_counts": None if queues is None else {
+            name: queue["stalled_in_progress_count"]
+            for name, queue in queues.items() if queue.get("stalled_in_progress_count")
+        },
+    }
 
 
 def close_windows(db, now, seconds):
@@ -212,8 +342,22 @@ def close_windows(db, now, seconds):
     """,(seconds,seconds,cutoff)).fetchall()
     with db:
         for start,last_event_id in windows:
+            end = start + seconds
+            closing = db.execute("""SELECT payload FROM events WHERE event='operations_snapshot'
+                AND ts>=? AND ts<? ORDER BY ts,id LIMIT 1""",(end,end+90)).fetchone()
+            closing_snapshot = json.loads(closing[0]) if closing else None
             items=(json.loads(row[0]) for row in db.execute('SELECT payload FROM events WHERE ts>=? AND ts<? ORDER BY ts,id',(start,start+seconds)))
-            summary=aggregate(items,duration=seconds,end=start+seconds)
+            summary=aggregate(items,duration=seconds,end=end,closing_snapshot=closing_snapshot)
+            if summary["business_issues"] is not None and not _dict(closing_snapshot).get("business_issues"):
+                # Give the normal one-minute sampler a chance to cover the last seconds.
+                if not closing_snapshot and now < end + min(90, seconds):
+                    continue
+                summary["business_issues"]["new"] = None
+                summary["business_issues"]["actionable"] = None
+                if not closing_snapshot:
+                    summary["current_alerts"] = None
+                    summary["recovered_alerts"] = None
+                    summary["current_health"] = _health_facts({})
             db.execute("""
                 INSERT INTO windows(start,end,aggregate,last_event_id) VALUES (?,?,?,?)
                 ON CONFLICT(start) DO UPDATE SET aggregate=excluded.aggregate,last_event_id=excluded.last_event_id,
@@ -233,23 +377,13 @@ def evaluate_alerts(db, now, *, started):
             errors[event['route']]+=1
     current.update('interface_failure:http_5xx:'+route for route,count in errors.items() if count>=3)
     recent=db.execute("SELECT ts,payload FROM events WHERE event='operations_snapshot' AND ts<=? ORDER BY ts DESC,id DESC LIMIT 2",(now,)).fetchall()
+    active={row[0] for row in db.execute('SELECT key FROM alert_state')}
     if now-(recent[0][0] if recent else started)>=180:
         current.add('monitor_failure:snapshot_missing')
-    elif recent:
-        def signals(row):
-            """Return stable categories, never a raw exception or identifying payload."""
-            return {':'.join([a['category'],a['code'],a.get('queue',a.get('component',''))]).rstrip(':')
-                    for a in json.loads(row[1]).get('alerts',[])}
-        latest=signals(recent[0])
-        current.update(key for key in latest if not key.startswith('queue_stalled:'))
-        if len(recent)>1:
-            current.update(key for key in latest & signals(recent[1]) if key.startswith('queue_stalled:'))
-    active={row[0] for row in db.execute('SELECT key FROM alert_state')}
-    # Loss of visibility must not clear an existing queue or database alert.
-    if 'monitor_failure:snapshot_missing' in current:
         current.update(key for key in active if key.startswith(('queue_','database_')))
-    elif recent and json.loads(recent[0][1]).get('queues') is None:
-        current.update(key for key in active if key.startswith('queue_'))
+    elif recent:
+        previous = _alert_signals(json.loads(recent[1][1])) if len(recent) > 1 else set()
+        current.update(_confirmed_alerts(json.loads(recent[0][1]), previous, active))
     with db:
         for key in sorted(current-active):
             db.execute('INSERT INTO alert_state VALUES (?,?)',(key,now))
@@ -268,8 +402,81 @@ def _summary_text(text):
     return text.strip()
 
 
+def _summary_facts(summary):
+    """Send explicit window metrics, excluding overlapping raw queue counts and timestamp buckets."""
+    if "http_requests" not in summary:
+        return summary  # A previously saved window may use the older aggregate format.
+    facts = {key: summary[key] for key in (
+        "window_end_utc", "window_seconds", "http_requests", "http_status_counts",
+        "snapshot_count", "database_samples", "database_alert_samples", "business_issues",
+        "current_alerts",
+    )}
+    facts.update(summary.get("current_health") or _health_facts(summary["latest_snapshot"]))
+    facts["recovered_alerts"] = summary.get("recovered_alerts")
+    facts["other_events"] = {key: count for key, count in summary["incident_counts"].items()
+                             if not key.startswith(("queue_", "interface_failure:", "database_failure:"))}
+    return facts
+
+
+def _summary_report(facts, analysis):
+    """Keep verified numbers separate from the model's assessment and never turn missing data into zero."""
+    if "http_requests" not in facts:
+        return analysis
+    http = facts["http_requests"]
+    lines = [f"接口请求 {http['total']} 次，失败 {http['failed']} 次"
+             + (f"，结果不明 {http['unclassified']} 次" if http["unclassified"] else "") + "。"]
+    if facts["database_alert_samples"] is None:
+        lines.append("缺少数据库采样。")
+    elif facts["database_alert_samples"]:
+        lines.append(f"数据库有 {facts['database_alert_samples']} 份异常采样。")
+    elif facts["database_samples"] == facts["snapshot_count"]:
+        lines.append("本期数据库采样正常。")
+    else:
+        lines.append("数据库采样不全。")
+    if all(_dict(_dict(facts["heartbeats"]).get(name)).get("status") == "online"
+           for name in ("scheduler", "worker")):
+        lines.append("调度器和工作进程在线。")
+    issues = facts["business_issues"]
+    if issues is None:
+        lines.append("缺少按运行去重的业务统计。")
+    else:
+        total, new, active = issues["cumulative"], issues["new"], issues["actionable"]
+        lines.append(f"业务异常累计 {sum(total.values())} 次（失败 {total['failed']} 次，结果未知 {total['unknown']} 次），")
+        for label, count in (("本期新增", new), ("当前需处理", active)):
+            if count is None:
+                lines.append(f"{label}无法确定")
+            else:
+                lines.append(f"{label} {sum(count.values())} 次")
+                if any(count.values()):
+                    lines.append(f"（失败 {count['failed']} 次，结果未知 {count['unknown']} 次）")
+            lines.append("，" if label == "本期新增" else "。")
+    recovered = facts["recovered_alerts"] or ()
+    if any(key.startswith("database_failure:") for key in recovered):
+        lines.append("本期数据库告警在汇总时已恢复。" if not any(
+            key.startswith("database_failure:") for key in (facts["current_alerts"] or ())
+        ) else "本期部分数据库告警已解除。")
+    delays = [key for key in recovered if key.startswith("queue_stalled:")]
+    if delays:
+        if delays == ["queue_stalled:record_change_unprocessed:follow_up"]:
+            lines.append("本期跟进队列曾积压，汇总时已恢复。")
+        else:
+            lines.append(f"本期有 {len(delays)} 项后台任务告警在汇总时已恢复。")
+    return _summary_text("".join(lines) + "\n" + analysis)
+
+
 class NexusSummarizer:
     """Send aggregate-only, tool-free completion requests with a dedicated Nexus execute key."""
+
+    instruction = (
+        "只分析本次最后一份运维数据，用中文给出一句简短判断或操作建议，不猜原因或用户数据。"
+        "程序会另附准确数字，不复述数字、字段名、链接或标识。"
+        "business_issues 按业务运行去重，cumulative 是含本期的历史累计，new 是本期新增，"
+        "actionable 是当前需核查的部分，三者不能相加。历史累计不代表正在发生。"
+        "http_requests.failed 和 database_alert_samples 为零表示采样未发现对应异常，"
+        "未列出的状态码不代表未知。current_alerts 是汇总时仍在告警的项目，"
+        "recovered_alerts 中的告警已解除，不再提示排查。other_events 是时段内其他事件。"
+        "统计为 null 时说明缺少相应采样。确有异常时指出要核查的对象，不建议重发结果未知的操作。"
+    )
 
     def __init__(self, url, key_file, owner, provider, model):
         """Validate destination and keep credentials outside command arguments and logs."""
@@ -288,7 +495,8 @@ class NexusSummarizer:
         self.model=model
 
     def __call__(self, summary, window):
-        """Start one fresh operations-only run; send no tools, prior messages, or record IDs."""
+        """Send only anonymous facts and append the assessment to the verified counts."""
+        facts = _summary_facts(summary)
         with httpx.Client(timeout=40,trust_env=False,follow_redirects=False,
                           headers={'Authorization':'Bearer '+self.key}) as client:
             response=client.post(self.url+'/runs',json={'user_request':'Assistant 运维聚合摘要','user_id':self.owner,'run_type':'operations_summary'})
@@ -298,16 +506,14 @@ class NexusSummarizer:
                 raise ValueError('invalid_nexus_run')
             result=client.post(self.url+'/responses',json={
                 'run_id':run,'provider':self.provider,'model':self.model,'tools':[],
-                'input':_encode(summary),'instructions':
-                '以中文总结给定的 Assistant 运维聚合数据。区分接口失败、队列卡住、数据库异常；'
-                '只使用给定数字，不猜原因或用户数据。样本缺失要明确说未知。只返回简短文字，无链接或标识。',
+                'input':_encode(facts),'instructions':self.instruction,
                 'append_input_to_context':False,'max_output_tokens':700,'timeout_seconds':30,
                 'idempotency_key':f'assistant-operations-{window}','stream':False})
             result.raise_for_status()
             body=result.json()
             if body.get('status')!='completed' or body.get('tool_calls'):
                 raise ValueError('invalid_nexus_response')
-            return _summary_text(body.get('output_text'))
+            return _summary_report(facts, _summary_text(body.get('output_text')))
 
 
 def summarize_next(db, summarize: Callable, now, *, seconds):

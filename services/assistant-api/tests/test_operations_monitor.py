@@ -70,3 +70,57 @@ async def test_fault_events_distinguish_interface_queue_and_database(tmp_path, c
     assert unavailable['alerts'][0]['category']=='database_failure'
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM nexus_runs").fetchone()[0]==0
+
+
+@pytest.mark.asyncio
+async def test_business_issues_count_runs_not_queue_rows_and_retire_closed_rules(tmp_path):
+    """Exercise all three copies of an outcome plus two separate tasks without run IDs."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from assistant_api.models import AgentResponseReceipt, FollowUp, FollowUpExecution, NexusRun
+    from assistant_api.operations_monitor import collect
+
+    now = datetime(2030, 1, 2, 3, 10, tzinfo=UTC)
+    path = tmp_path / "issues.db"
+    settings = Settings(_env_file=None, environment="test", database_url=f"sqlite+aiosqlite:///{path}")
+    await init(settings.database_url)
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as db:
+        user = User(email="issues@example.test", password_verifier="hidden", display_name="hidden")
+        db.add(user)
+        db.flush()
+        matter = Matter(user_id=user.user_id, title="hidden")
+        db.add(matter)
+        db.flush()
+        for index in range(4):
+            key = f"private-{index}"
+            state = "unknown" if index < 3 else "failed"
+            when = now - timedelta(days=10) if index < 2 else now - timedelta(minutes=1)
+            rule = FollowUp(user_id=user.user_id, matter_id=matter.matter_id, idempotency_key=key,
+                            title=key, instruction=key, references_json=[], trigger_json={},
+                            state="enabled" if index == 2 else "closed")
+            run = NexusRun(user_id=user.user_id, request_text=key, idempotency_key=key,
+                           status=state, local_run_id=key, updated_at=when)
+            db.add_all([rule, run])
+            db.flush()
+            db.add(FollowUpExecution(user_id=user.user_id, follow_up_id=rule.follow_up_id, rule_version=1,
+                                     state=state, trigger_key=key, local_run_id=key, updated_at=when))
+            db.add(AgentResponseReceipt(execution_id=key, response_id=key, local_run_id=key,
+                                        request_json={}, status=state, updated_at=when))
+        for index in range(2):
+            db.add(MatterSupplement(user_id=user.user_id, matter_id=matter.matter_id, request_json={},
+                                    ai_status="failed", idempotency_key=f"no-run-{index}", updated_at=now))
+        db.commit()
+    engine.dispose()
+    observed = collect(settings, now)
+    assert "private-" not in json.dumps(observed)
+    assert observed["business_issues"]["cumulative"] == {"failed": 3, "unknown": 3}
+    assert observed["business_issues"]["actionable"] == {"failed": 0, "unknown": 1}
+    assert [a for a in observed["alerts"] if a["category"] == "queue_failure"] == [
+        {"category": "queue_failure", "code": "outcome_unknown"}]
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE follow_ups SET state='closed'")
+    closed = collect(settings, now)
+    assert closed["business_issues"]["cumulative"] == observed["business_issues"]["cumulative"]
+    assert closed["business_issues"]["actionable"] == {"failed": 0, "unknown": 0}
+    assert not [a for a in closed["alerts"] if a["category"] == "queue_failure"]

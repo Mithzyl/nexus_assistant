@@ -28,6 +28,9 @@ BUSINESS_COUNTS = (
 )
 STALE_WITHOUT_LEASE_SECONDS = 900
 MIN_FREE_BYTES = 512 * 1024**2
+# Two maximum collector windows. Keep the JSON line below the collector's 64 KiB limit.
+ISSUE_LOOKBACK_SECONDS = 7200
+MAX_ISSUE_TIMES = 1000
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,89 @@ def _queue(db, definition, now, *, enabled):
             'scheduled_retry_count':sum(row[2] for row in rows),
             'oldest_ready_age_seconds':max(ages,default=None),'stalled_in_progress_count':sum(row[4] for row in rows),
             'failed_last_24h':sum(row[5] for row in rows)}
+
+
+def business_issues(db, now):
+    """Count retained failures once per owner/run, without exporting IDs or reading business text.
+
+    A linked follow-up decides whether the run still needs attention, including its
+    duplicate model and callback rows. Unlinked jobs keep their own table and primary
+    key. Unknown wins over failed if different components disagree about one run.
+    """
+    rows = db.execute("""
+        WITH observations(owner, identity, outcome, observed, needs_review) AS (
+            SELECT e.user_id, COALESCE(NULLIF(e.local_run_id,''),'follow:'||e.execution_id),
+                   e.state, e.updated_at,
+                   CASE WHEN f.follow_up_id IS NOT NULL THEN
+                       f.state='enabled' AND f.version=e.rule_version
+                       AND m.status IN ('active','waiting') AND m.deleted_at IS NULL
+                       AND e.state NOT IN ('succeeded','skipped','cancelled') END
+            FROM follow_up_executions e
+            LEFT JOIN follow_ups f ON f.user_id=e.user_id AND f.follow_up_id=e.follow_up_id
+            LEFT JOIN matters m ON m.user_id=e.user_id AND m.matter_id=f.matter_id
+            WHERE e.state IN ('failed','unknown') OR e.local_run_id IS NOT NULL
+            UNION ALL
+            SELECT user_id, local_run_id, status, COALESCE(completed_at,updated_at), NULL
+            FROM nexus_runs WHERE status IN ('failed','unknown')
+            UNION ALL
+            SELECT r.user_id, a.local_run_id, a.status, a.updated_at,
+                   CASE WHEN r.status IN ('succeeded','cancelled') THEN 0 END
+            FROM agent_response_receipts a JOIN nexus_runs r ON r.local_run_id=a.local_run_id
+            WHERE a.status IN ('failed','unknown')
+            UNION ALL
+            SELECT user_id, COALESCE(NULLIF(local_run_id,''),'supplement:'||supplement_id),
+                   ai_status, updated_at, NULL
+            FROM matter_supplements WHERE ai_status IN ('failed','unknown')
+            UNION ALL
+            SELECT user_id, COALESCE(NULLIF(local_run_id,''),'memory:'||operation_id),
+                   status, COALESCE(completed_at,updated_at), NULL
+            FROM assistant_memory_operations WHERE status IN ('failed','unknown')
+            UNION ALL
+            SELECT user_id, COALESCE(NULLIF(ai_run_id,''),'check:'||check_id), status, updated_at, NULL
+            FROM commute_checks WHERE status IN ('failed','unknown')
+            UNION ALL
+            SELECT user_id, 'notice:'||outbox_id, status, updated_at, julianday(expires_at)>julianday(:now)
+            FROM notification_outbox WHERE status IN ('failed','unknown')
+            UNION ALL
+            SELECT user_id, 'browser:'||delivery_id, status, updated_at, NULL
+            FROM browser_push_deliveries WHERE status IN ('failed','unknown')
+        ), issues AS (
+            SELECT MAX(outcome='unknown') AS uncertain,
+                   MIN(CASE WHEN outcome IN ('failed','unknown') THEN strftime('%s', observed) END) AS first_at,
+                   MAX(needs_review) AS review
+            FROM observations GROUP BY owner,identity
+            HAVING MAX(outcome IN ('failed','unknown'))
+        )
+        SELECT uncertain, CAST(first_at AS INTEGER), COUNT(*), SUM(COALESCE(review,uncertain))
+        FROM issues GROUP BY uncertain,first_at
+    """, {"now": now.isoformat()})
+    cumulative = {"failed": 0, "unknown": 0}
+    actionable = cumulative.copy()
+    times = {}
+    complete = True
+    for uncertain, stamp, total, review in rows:
+        key = "unknown" if uncertain else "failed"
+        cumulative[key] += total
+        actionable[key] += review
+        if stamp is None or stamp > now.timestamp():
+            complete = False
+        elif stamp >= now.timestamp() - ISSUE_LOOKBACK_SECONDS:
+            if len(times) >= MAX_ISSUE_TIMES and stamp not in times:
+                complete = False
+                continue
+            times.setdefault(stamp, [stamp, 0, 0, 0, 0])
+            times[stamp][1 + uncertain] = total
+            times[stamp][3 + uncertain] = review
+    # Only a sparse, anonymous time histogram crosses the database boundary.
+    return {"cumulative": cumulative, "actionable": actionable,
+            "recent": list(times.values()) if complete else None}
+
+
+def business_issue_alerts(issues):
+    """Report open business conditions, never an alert per copy of a historical outcome."""
+    return [{"category": "queue_failure", "code": code}
+            for kind, code in (("unknown", "outcome_unknown"), ("failed", "action_required"))
+            if issues["actionable"][kind]]
 
 
 def _heartbeats(db, now, stale_seconds):
@@ -172,6 +258,8 @@ def collect(settings: Settings, now: datetime) -> dict:
             result['queues'] = {name:_queue(db,definition,now,enabled=(name!='browser_push' or settings.web_push_enabled))
                                 for name,definition in QUEUES.items()}
             result['dispatch'] = _pending_rules(db,now)
+            result['business_issues'] = business_issues(db, now)
+            alerts.extend(business_issue_alerts(result['business_issues']))
             result['business_counts'] = {table:db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
                                          for table in BUSINESS_COUNTS}
     except sqlite3.Error as exc:
@@ -193,8 +281,6 @@ def collect(settings: Settings, now: datetime) -> dict:
             alerts.append({'category':'queue_stalled','code':'ready_wait_exceeded','queue':name})
         if summary['stalled_in_progress_count']:
             alerts.append({'category':'queue_stalled','code':'execution_timeout','queue':name})
-        if summary['counts'].get('unknown'):
-            alerts.append({'category':'queue_failure','code':'outcome_unknown','queue':name})
     due_age = result['dispatch']['oldest_due_age_seconds']
     if due_age is not None and due_age>=settings.monitor_queue_stall_seconds:
         alerts.append({'category':'queue_stalled','code':'due_without_execution','queue':'follow_up'})
