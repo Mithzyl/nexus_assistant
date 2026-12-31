@@ -195,7 +195,7 @@ async def intake_stream(request: Request, payload: schemas.IntakeRequest,
             previous = text
             queue.put_nowait(("answer", {"text": text}))
     async def execute():
-        """Persist API planning and send its public result independently of browser disconnects."""
+        """Return a recovered answer if the original stream lost its first Nexus event."""
         token = sink.set(observe)
         try:
             async with request.app.state.session_factory() as db:
@@ -220,8 +220,15 @@ async def intake_stream(request: Request, payload: schemas.IntakeRequest,
                     row = await db.scalar(select(NexusRun).where(
                         NexusRun.user_id == user.user_id,
                         NexusRun.idempotency_key == f"matter-intake:{payload.idempotency_key}"))
-                    if row is not None and row.workflow_execution_id and row.status in {"pending", "running", "unknown"}:
+                    if row is not None and row.nexus_run_id and row.status in {"pending", "running", "unknown"}:
                         row = await run_service.refresh_run(db, client, user=user, row=row)
+                        if row.status == "succeeded":
+                            recovered = operation_intake.response_for(row)
+                            if recovered["outcome"] == "failed":
+                                queue.put_nowait(("error", stream_failure(recovered, row)))
+                            else:
+                                queue.put_nowait(("result", _intake_response(result=recovered, response=Response())))
+                            return
                     failure = public_failure(row, exc)
             except Exception:
                 pass  # Preserve the structured unknown result if reconciliation also fails.

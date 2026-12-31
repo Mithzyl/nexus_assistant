@@ -7,8 +7,10 @@ already-verified local user, and move runs, workflow events and results.
 The current server contract is:
   X-Application-Id: <application>
   X-External-User-Id: <local user id>
-  POST /api/v1/app/runs {"user_request": ...}
+  POST /api/v1/app/runs {"user_request": ..., optional "capabilities": []}
   POST /api/v1/app/runs/{run_id}/agent-workflows {general_agent body}
+  GET  /api/v1/app/runs/{run_id}/agent-workflow
+  GET  /api/v1/app/runs/{run_id}/diagnostics
   GET  /api/v1/app/agent-workflows/{id}/events
   GET  /api/v1/app/agent-workflows/{id}/result
 """
@@ -18,12 +20,17 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlencode
 
 import httpx
+from pydantic import ValidationError
 
 from assistant_api.nexus_client.errors import (
+    ADMISSION_MESSAGES,
+    NexusAdmissionError,
+    NexusContextWindowError,
+    NexusWindowConfigurationError,
     NexusError,
     NexusMemoryError,
     NexusProtocolError,
@@ -44,6 +51,15 @@ from assistant_api.nexus_client.models import (
 from assistant_api.nexus_client.sse import iter_sse
 
 APPLICATION_PREFIX = "/api/v1/app"
+RunResponse = TypeVar("RunResponse", RunView, WorkflowView, WorkflowResultView)
+
+
+def _parse_run_response(model: type[RunResponse], body: dict[str, Any]) -> RunResponse:
+    """Treat incomplete upstream projections as a protocol failure, retaining the original Run."""
+    try:
+        return model.model_validate(body)
+    except ValidationError as exc:
+        raise NexusProtocolError("Invalid Nexus run or workflow response") from exc
 
 
 class NexusPilotClient:
@@ -146,7 +162,7 @@ class NexusPilotClient:
                     code = None
                 if isinstance(code, str) and code in memory_codes and response.status_code in {404, 409, 422, 503}:
                     raise NexusMemoryError(code, response.status_code)
-            raise error_for_status(response.status_code, _detail_from(response))
+            raise _response_error(response)
         try:
             body = response.json()
         except ValueError as exc:
@@ -156,14 +172,33 @@ class NexusPilotClient:
         return body
 
     async def create_run(self, external_user_id: str, payload: RunCreateRequest) -> RunView:
-        """Create the durable Run. The current API accepts only user_request."""
+        """Create the durable Run with its optional restriction on native tools."""
 
         body = await self._post(
             f"{APPLICATION_PREFIX}/runs",
             payload.model_dump(mode="json", exclude_none=True),
             external_user_id=external_user_id,
         )
-        return RunView.model_validate(body)
+        return _parse_run_response(RunView, body)
+
+    async def workflow_for_application_run(
+        self, external_user_id: str, run_id: str, *, require_pending_if_absent: bool = False
+    ) -> str | None:
+        """Read owned diagnostics. A new start needs positive evidence of an unused pending Run."""
+        diagnostics = await self._get(f"{APPLICATION_PREFIX}/runs/{run_id}/diagnostics", external_user_id=external_user_id)
+        run = diagnostics.get("run")
+        if (diagnostics.get("application_id") != self.application_id
+                or not isinstance(run, dict) or run.get("run_id") != run_id):
+            raise NexusProtocolError("Unexpected application run identity")
+        workflow = diagnostics.get("workflow")
+        if workflow is None and "workflow" in diagnostics:
+            if require_pending_if_absent and run.get("status") != "pending":
+                raise NexusProtocolError("Run is not awaiting a workflow")
+            return None
+        workflow_id = workflow.get("workflow_execution_id") if isinstance(workflow, dict) else None
+        if not isinstance(workflow_id, str) or not workflow_id:
+            raise NexusProtocolError("Missing workflow identity")
+        return workflow_id
 
     async def start_workflow_events(
         self, external_user_id: str, run_id: str, payload: WorkflowCreateRequest
@@ -189,9 +224,13 @@ class NexusPilotClient:
                 async with self._client.stream(method, path, headers=request_headers, **kwargs) as response:
                     if response.status_code >= 400:
                         await response.aread()
-                        raise error_for_status(response.status_code, _detail_from(response))
+                        raise _response_error(response)
                     async for event in iter_sse(response.aiter_lines()):
                         data = self.event_payload(event)
+                        if data.get("run_id", run_id) != run_id or (
+                            workflow_id and data.get("workflow_execution_id", workflow_id) != workflow_id
+                        ):
+                            raise NexusProtocolError("Workflow event identity mismatch")
                         event_id = event.id
                         if event_id and cursor and event_id.isdigit() and cursor.isdigit() and int(event_id) <= int(cursor):
                             continue
@@ -214,21 +253,33 @@ class NexusPilotClient:
         except httpx.HTTPError as exc:
             raise NexusUnavailableError("NexusPilot workflow stream was interrupted") from exc
 
+    async def get_run_workflow_summary(self, external_user_id: str, run_id: str) -> WorkflowView:
+        """Discover a lost acceptance under the original App, external user and Run, without POST."""
+        body = await self._get(
+            f"{APPLICATION_PREFIX}/runs/{run_id}/agent-workflow", external_user_id=external_user_id
+        )
+        summary = _parse_run_response(WorkflowView, body)
+        if summary.run_id != run_id:
+            raise NexusProtocolError("Unexpected application run identity")
+        return summary
+
     async def get_workflow_summary(self, external_user_id: str, workflow_id: str) -> WorkflowView:
+        """Read a workflow projection, rejecting incomplete responses during a rolling upgrade."""
         body = await self._get(
             f"{APPLICATION_PREFIX}/agent-workflows/{workflow_id}",
             external_user_id=external_user_id,
         )
-        return WorkflowView.model_validate(body)
+        return _parse_run_response(WorkflowView, body)
 
     async def get_workflow_result(
         self, external_user_id: str, workflow_id: str
     ) -> WorkflowResultView:
+        """Decode the saved result without converting a failed lookup into another execution."""
         body = await self._get(
             f"{APPLICATION_PREFIX}/agent-workflows/{workflow_id}/result",
             external_user_id=external_user_id,
         )
-        return WorkflowResultView.model_validate(body)
+        return _parse_run_response(WorkflowResultView, body)
 
     async def cancel_workflow(self, external_user_id: str, workflow_id: str) -> WorkflowView:
         """Ask NexusPilot to stop future nodes; the remote state stays authoritative."""
@@ -238,7 +289,7 @@ class NexusPilotClient:
             {},
             external_user_id=external_user_id,
         )
-        return WorkflowView.model_validate(body)
+        return _parse_run_response(WorkflowView, body)
 
     async def query_memory(
         self, external_user_id: str, payload: MemoryQueryRequest
@@ -315,7 +366,7 @@ class NexusPilotClient:
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise error_for_status(response.status_code, _detail_from(response))
+                    raise _response_error(response)
                 async for event in iter_sse(response.aiter_lines()):
                     yield event
         except httpx.TimeoutException as exc:
@@ -334,6 +385,33 @@ class NexusPilotClient:
         if not isinstance(value, dict):
             raise NexusProtocolError(f"Event {event.id or '?'} is not a JSON object")
         return value
+
+
+def _response_error(response: httpx.Response) -> NexusError:
+    """Decode typed routing errors and the two distinct App limits from the public API."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and response.status_code in {400, 413, 422, 429, 503}:
+        if response.status_code == 429:
+            if body.get("detail") == "Application request limit reached":
+                return NexusAdmissionError("rate_limited", retryable=True)
+            if body.get("detail") == "Application token allowance exhausted":
+                return NexusAdmissionError("budget_exceeded")
+        for error in (body.get("detail"), body.get("error"), body):
+            if isinstance(error, dict):
+                code = error.get("error_code") or error.get("type") or error.get("code")
+                if not isinstance(code, str):
+                    continue
+                if code == "unsupported_capability" and error.get("message") == "Routed request exceeds model context":
+                    return NexusContextWindowError(NexusContextWindowError.public_message)
+                if code in ADMISSION_MESSAGES:
+                    return NexusAdmissionError(code, retryable=error.get("retryable") is True)
+                for error_type in (NexusContextWindowError, NexusWindowConfigurationError):
+                    if code == error_type.code:
+                        return error_type(error_type.public_message)
+    return error_for_status(response.status_code, _detail_from(response))
 
 
 def _detail_from(response: httpx.Response) -> str:

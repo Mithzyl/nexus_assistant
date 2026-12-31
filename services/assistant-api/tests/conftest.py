@@ -51,6 +51,7 @@ class FakeNexus:
         self.workflow_release = asyncio.Event()
         self.run_seq = 0
         self.workflow_seq = 0
+        self.run_by_workflow = {}
         self.final_text = "已收到你的问题。"
 
     @staticmethod
@@ -112,7 +113,9 @@ class FakeNexus:
                     self.fail_run_create_status, json={"detail": "upstream refused"}
                 )
             payload = json.loads(body)
-            if set(payload) != {"user_request"}:
+            if set(payload) != {"user_request"} and not (
+                set(payload) == {"user_request", "capabilities"} and payload["capabilities"] == []
+            ):
                 return httpx.Response(422, json={"detail": "extra fields forbidden"})
             self.run_seq += 1
             run_id = f"run_remote_{self.run_seq}"
@@ -150,9 +153,10 @@ class FakeNexus:
             }
             if not required <= set(payload) or {"agent_profile", "role_bindings", "reasoning"} & payload.keys():
                 return httpx.Response(422, json={"detail": "invalid workflow body"})
-            run_id = path.split("/")[6]
+            run_id = path.split("/")[-2]
             self.workflow_seq += 1
             workflow_id = f"wf_remote_{self.workflow_seq}"
+            self.run_by_workflow[workflow_id] = run_id
             first = (
                 "id: 1\nevent: agent.workflow.started\n"
                 'data: {"event_sequence":1,"event_type":"agent.workflow.started",'
@@ -172,6 +176,14 @@ class FakeNexus:
                 stream=_WorkflowStream(self, first, terminal),
             )
 
+        if path.endswith("/diagnostics") and request.method == "GET":
+            run_id = path.split("/")[-2]
+            workflow = next((key for key, owner in self.run_by_workflow.items() if owner == run_id), None)
+            return httpx.Response(200, json={
+                "application_id": "personal_assistant",
+                "run": {"run_id": run_id, "status": "running" if workflow else "pending"},
+                "workflow": {"workflow_execution_id": workflow} if workflow else None,
+            })
         workflow_id = None
         parts = path.split("/")
         if "agent-workflows" in parts:
@@ -179,6 +191,7 @@ class FakeNexus:
             if index + 1 < len(parts):
                 workflow_id = parts[index + 1]
 
+        owner_run_id = self.run_by_workflow.get(workflow_id, "run_remote_1")
         if path.endswith("/events") and workflow_id:
             if self.fail_stream_status is not None:
                 return httpx.Response(
@@ -195,7 +208,7 @@ class FakeNexus:
                 200,
                 json={
                     "workflow_execution_id": workflow_id,
-                    "run_id": "run_remote_1",
+                    "run_id": owner_run_id,
                     "workflow_name": "general_agent",
                     "workflow_version": "1.0.0",
                     "execution_profile": "general_tools_v1",
@@ -211,7 +224,7 @@ class FakeNexus:
                 200,
                 json={
                     "workflow_execution_id": workflow_id,
-                    "run_id": "run_remote_1",
+                    "run_id": owner_run_id,
                     "status": "cancelled",
                 },
             )
@@ -221,7 +234,7 @@ class FakeNexus:
                 200,
                 json={
                     "workflow_execution_id": workflow_id,
-                    "run_id": "run_remote_1",
+                    "run_id": owner_run_id,
                     "status": "completed",
                 },
             )
@@ -267,6 +280,7 @@ def build_settings() -> Settings:
         database_url="sqlite+aiosqlite:///:memory:",
         nexus_base_url="http://nexus.test",
         nexus_application_id="personal_assistant",
+        nexus_use_platform_default=False,
         nexus_application_token="test-application-token-32-characters",
         tool_callback_token="test-tool-callback-token-32-characters",
         allow_schema_create=True,

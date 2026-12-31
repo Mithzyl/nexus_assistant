@@ -90,10 +90,14 @@ def write_summary(row):
 
 
 def response_for(row: NexusRun) -> dict:
-    """Include the public reply state without changing the stored run status."""
+    """Project the reply, known service refusals and confirmed writes for polling and history."""
     result = _response_for(row)
     if result['outcome'] in {'failed', 'unknown', 'cancelled'}:
         result['pending_context'].update(write_summary(row))
+        from assistant_api.nexus_client.errors import PUBLIC_NEXUS_MESSAGES
+        if row.error_code in PUBLIC_NEXUS_MESSAGES:
+            from assistant_api.services.intake_failures import public_failure
+            result['error'] = public_failure(row)['error']
     reply = intake_replies.reply_metadata(row, result)
     stage = {'answer': 'completed', 'draft': 'completed', 'needs_clarification': 'awaiting_reply',
              'failed': 'failed', 'unknown': 'unknown', 'cancelled': 'cancelled'}.get(result['outcome'], row.intake_stage)

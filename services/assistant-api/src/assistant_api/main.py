@@ -211,12 +211,14 @@ def create_app(
     async def nexus_error_handler(request: Request, error: NexusError) -> JSONResponse:
         """Translate remote failures without exposing remote internals."""
 
+        from assistant_api.nexus_client.errors import public_nexus_message
+
         status_code, code = _nexus_status(error)
         return _error_response(
             request,
             status_code,
             code,
-            str(error),
+            public_nexus_message(error),
             retryable=bool(error.retryable),
         )
 
@@ -263,7 +265,11 @@ def create_app(
 def _nexus_status(error: NexusError) -> tuple[int, str]:
     """Map a remote failure to a local status that keeps the cause distinguishable."""
 
-    from assistant_api.nexus_client.errors import NexusMemoryError
+    from assistant_api.nexus_client.errors import NexusAdmissionError, NexusContextWindowError, NexusMemoryError
+    if isinstance(error, NexusAdmissionError):
+        return 503, error.code
+    if isinstance(error, NexusContextWindowError):
+        return 422, error.code
     if isinstance(error, NexusMemoryError):
         return error.status_code, error.code
     if error.code == "nexus_timeout":

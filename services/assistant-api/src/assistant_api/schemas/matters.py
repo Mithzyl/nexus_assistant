@@ -535,6 +535,7 @@ class IntakeResponse(BaseModel):
 
 
 class IntakeResultRead(BaseModel):
+    error: dict | None = None
     source: Literal['chat','follow_up'] = 'chat'
     follow_up_id: str | None = None
     follow_up_execution_id: str | None = None

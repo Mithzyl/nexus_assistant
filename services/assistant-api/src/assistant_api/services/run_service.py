@@ -17,7 +17,6 @@ from `user_asks`, so an internal run cannot leak into it.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -39,6 +38,12 @@ from assistant_api.nexus_client import (
     RunCreateRequest,
     WorkflowCreateRequest,
     WorkflowView,
+)
+from assistant_api.nexus_client.errors import (
+    PUBLIC_NEXUS_MESSAGES,
+    NexusConflictError,
+    NexusContextWindowError,
+    NexusUnavailableError,
 )
 from assistant_api.services import ai_tasks
 
@@ -103,13 +108,14 @@ def answer_text(row: NexusRun) -> str | None:
 def workflow_request(
     settings: Settings, idempotency_key: str, caller_configuration: dict | None = None
 ) -> WorkflowCreateRequest:
-    """Send execution limits and the task protocol, leaving all model selection to Nexus."""
+    """Request the platform alias only on upgraded deployments. Nexus selects the model."""
     return WorkflowCreateRequest(
         workflow_name=settings.nexus_workflow_name,
         workflow_version=settings.nexus_workflow_version,
         execution_profile=settings.nexus_execution_profile,
         idempotency_key=idempotency_key,
         review_policy=settings.nexus_review_policy,
+        model="default" if settings.nexus_use_platform_default else None,
         stream=True,
         **(caller_configuration or {}),
     )
@@ -275,8 +281,8 @@ async def launch_ai_task(
 ) -> NexusRun:
     """Create the remote run after the local row is committed, then observe it.
 
-    The create call is the only step that can leave `unknown`: a timeout means the
-    remote side may exist, so it is recorded and never retried automatically.
+    A timeout may leave either creation step unconfirmed. Keep the identifiers
+    already obtained, so refresh can reconcile without creating a second run.
     """
 
     # End any open read transaction before the network call: a SQLite SHARED lock
@@ -284,15 +290,24 @@ async def launch_ai_task(
     # committed by create_ai_task.
     await db.commit()
     if not row.nexus_run_id:
+        # A caller-processed task receives its own operation catalogue. Do not
+        # implicitly grant additional hosted memory tools on upgraded servers.
+        workflow = (row.context_json or {}).get("caller_workflow") or {}
+        restrict_tools = (
+            settings.nexus_use_platform_default
+            and workflow.get("application_native_tools_enabled") is False
+        )
         try:
             run = await client.create_run(
-                user.user_id, RunCreateRequest(user_request=row.request_text)
+                user.user_id, RunCreateRequest(
+                    user_request=row.request_text, capabilities=[] if restrict_tools else None
+                )
             )
-        except NexusTimeoutError as exc:
+        except (NexusTimeoutError, NexusProtocolError) as exc:
             await _finish(db, row, status="unknown", error_code=exc.code)
             raise
         except NexusError as exc:
-            await _finish(db, row, status="failed", error_code=exc.code)
+            await _finish(db, row, status="failed", error_code=exc.code, retryable=exc.retryable)
             raise
         row.nexus_run_id = run.run_id
         await db.commit()
@@ -317,8 +332,8 @@ async def _start_workflow(
 ) -> NexusRun:
     """Start observing one workflow for an already-created remote Run.
 
-    The workflow request carries a deterministic idempotency key. Recovery uses
-    the saved run id and the same key; it never creates a second Nexus Run.
+    The initial request carries a stable key. A later recovery uses reads of
+    the saved Run, even if the platform's default route has changed since.
     """
 
     try:
@@ -381,12 +396,7 @@ async def resume_ai_task(
     user: User,
     row: NexusRun,
 ) -> NexusRun:
-    """Reconcile an existing local run from its saved identifiers.
-
-    Ordering matters: a saved remote run id is authoritative. Only when no run
-    id exists do we report `unknown` and refuse to create a replacement,
-    because the local idempotency key alone cannot prove the remote outcome.
-    """
+    """Recover by reading. Only a confirmed, unused pending Run can receive its first workflow."""
 
     if row.status == "cancelled":
         return row
@@ -396,21 +406,24 @@ async def resume_ai_task(
                 db, row, status="unknown", error_code="nexus_run_mapping_unknown"
             )
         return row
-    if row.workflow_execution_id:
-        return await refresh_run(db, client, user=user, row=row)
-    active = _workflow_tasks.get(row.local_run_id)
-    if active is not None and not active.done():
-        return row
-    try:
-        await _start_workflow(
-            db, client, settings, session_factory,
-            row=row, external_user_id=user.user_id,
-        )
-    except (AssistantError, NexusError):
-        # The observer records a truthful unknown/failed state; never fall back
-        # to a second remote Run or to a fabricated result.
-        await db.refresh(row)
-    return row
+    if row.status == "pending" and not row.workflow_execution_id and not observing_workflow(row.local_run_id):
+        await db.commit()
+        try:
+            existing = await client.workflow_for_application_run(
+                user.user_id, row.nexus_run_id, require_pending_if_absent=True
+            )
+            await db.refresh(row)
+            if row.status == "pending" and not row.workflow_execution_id and not observing_workflow(row.local_run_id):
+                if existing is None:
+                    return await _start_workflow(
+                        db, client, settings, session_factory, row=row, external_user_id=user.user_id
+                    )
+                row.workflow_execution_id = existing
+                await db.commit()
+        except (AssistantError, NexusError):
+            await db.refresh(row)
+            return row
+    return await refresh_run(db, client, user=user, row=row)
 
 
 async def wait_terminal(
@@ -488,37 +501,41 @@ async def refresh_run(
     A transient upstream failure leaves the last durable local projection intact.
     """
 
-    if not row.workflow_execution_id:
+    if row.status == "cancelled" or (row.status in TERMINAL_STATUSES and answer_text(row)):
         return row
-    if row.status == "cancelled":
-        # A cancellation already accepted by NexusPilot is terminal for this
-        # local projection; do not resurrect it from a late-successful stream.
-        return row
-    needs_result = not (row.status in TERMINAL_STATUSES and answer_text(row))
-    if row.status in TERMINAL_STATUSES and not needs_result:
+    if not row.workflow_execution_id and (
+        not row.nexus_run_id or row.status in {"failed", "succeeded"} or observing_workflow(row.local_run_id)
+    ):
         return row
     # No local write is pending here; release the read transaction before the
     # network round trip so other processes can write.
     await db.commit()
     try:
-        summary = await client.get_workflow_summary(
-            user.user_id, row.workflow_execution_id
-        )
+        if row.workflow_execution_id:
+            summary = await client.get_workflow_summary(user.user_id, row.workflow_execution_id)
+        else:
+            summary = await client.get_run_workflow_summary(user.user_id, row.nexus_run_id)
     except NexusError:
         return row
+    await db.refresh(row)
+    if row.status == "cancelled" or summary.run_id != row.nexus_run_id or (
+        row.workflow_execution_id and row.workflow_execution_id != summary.workflow_execution_id
+    ):
+        return row
+    row.workflow_execution_id = summary.workflow_execution_id
     status = map_workflow_status(summary.status)
-    if status:
-        row.status = status
-        if status in TERMINAL_STATUSES:
-            row.completed_at = datetime.now(UTC)
-        await db.commit()
-    if row.status in TERMINAL_STATUSES and not answer_text(row):
+    if summary.status in {"pending", "running", "waiting_for_input"} and row.status in {"pending", "unknown"}:
+        row.status, row.error_code, row.completed_at = "running", None, None
+    # Commit the identity first, but a completed summary is not itself an answer.
+    await db.commit()
+    if status in TERMINAL_STATUSES and not answer_text(row):
         await _persist_result(
             db,
             client,
             external_user_id=user.user_id,
             workflow_id=row.workflow_execution_id,
             row=row,
+            fallback_status=status,
         )
     await db.refresh(row)
     return row
@@ -641,7 +658,6 @@ async def _consume_workflow(
                     session_factory,
                     local_run_id=local_run_id,
                     workflow_id=workflow_id,
-                    remote_status=str(data.get("workflow_status") or "running"),
                 )
                 if not ready.done():
                     ready.set_result(
@@ -702,8 +718,12 @@ async def _consume_workflow(
                 await _finish(
                     db,
                     row,
-                    status="unknown" if workflow_id else "failed",
+                    status="unknown" if (
+                        (workflow_id and not isinstance(exc, NexusContextWindowError))
+                        or isinstance(exc, (NexusTimeoutError, NexusProtocolError, NexusUnavailableError, NexusConflictError))
+                    ) else "failed",
                     error_code=exc.code,
+                    retryable=exc.retryable,
                 )
         if not ready.done():
             ready.set_exception(exc)
@@ -717,7 +737,7 @@ async def _consume_workflow(
                 await _finish(
                     db,
                     row,
-                    status="unknown" if workflow_id else "failed",
+                    status="unknown",
                     error_code="nexus_protocol_error",
                 )
         if not ready.done():
@@ -729,18 +749,15 @@ async def _record_workflow_started(
     *,
     local_run_id: str,
     workflow_id: str,
-    remote_status: str,
 ) -> None:
+    """Save the accepted identity without publishing a terminal answer ahead of its result."""
     async with session_factory() as db:
         row = await db.get(NexusRun, local_run_id)
-        if row is None:
+        if row is None or row.status == "cancelled":
             return
         row.workflow_execution_id = workflow_id
-        mapped = map_workflow_status(remote_status)
-        if mapped:
-            row.status = mapped
-        elif row.status == "pending":
-            row.status = "running"
+        if row.status in {"pending", "unknown"}:
+            row.status, row.error_code, row.completed_at = "running", None, None
         await db.commit()
 
 
@@ -769,13 +786,13 @@ def _event_error_code(payload: dict[str, Any]) -> str | None:
     candidates: list[Any] = [payload.get("error_code")]
     error = payload.get("error")
     if isinstance(error, dict):
-        candidates.append(error.get("code"))
+        candidates.extend((error.get("error_code"), error.get("code")))
     public = payload.get("public_payload")
     if isinstance(public, dict):
         candidates.append(public.get("error_code"))
         inner = public.get("error")
         if isinstance(inner, dict):
-            candidates.append(inner.get("code"))
+            candidates.extend((inner.get("error_code"), inner.get("code")))
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()[:64]
@@ -795,7 +812,7 @@ async def _persist_result(
 
     The terminal status and answer are committed together, so a refresh cannot
     see a completed run with a missing answer while the result request is in
-    flight. If the result is unavailable, the status from the event is still kept.
+    flight. An unavailable answer after completion can be retrieved on the next read.
     """
 
     if row.status == "cancelled":
@@ -803,10 +820,18 @@ async def _persist_result(
     await db.commit()
     try:
         result = await client.get_workflow_result(external_user_id, workflow_id)
-    except NexusError:
+        if result.run_id != row.nexus_run_id or result.workflow_execution_id != workflow_id:
+            raise NexusProtocolError("Workflow result identity mismatch")
+    except NexusError as exc:
+        await db.refresh(row)
+        if row.status == "cancelled" or answer_text(row):
+            return
         if fallback_status:
-            row.status = fallback_status
-            row.completed_at = datetime.now(UTC)
+            if fallback_status == "succeeded":
+                row.status, row.error_code, row.completed_at = "unknown", exc.code, None
+            else:
+                row.status = fallback_status
+                row.completed_at = datetime.now(UTC)
             await db.commit()
         return
     # The callback and stream observer use separate sessions. Read the newest
@@ -817,6 +842,8 @@ async def _persist_result(
     status = map_workflow_status(result.status)
     if status:
         row.status = status
+    if status == "succeeded":
+        row.error_code = None
     final_output = result.final_output if isinstance(result.final_output, dict) else {}
     final_text = final_output.get("final_text")
     payload: dict[str, Any] = {"workflow_status": result.status}
@@ -826,6 +853,13 @@ async def _persist_result(
     if error and isinstance(error.get("error_code"), str):
         row.error_code = error["error_code"]
         payload["error_code"] = error["error_code"]
+        if row.error_code in PUBLIC_NEXUS_MESSAGES:
+            payload["error"] = {
+                "error_code": row.error_code,
+                "public_message": PUBLIC_NEXUS_MESSAGES[row.error_code],
+                "outcome_is_known": error.get("outcome_is_known") is True,
+                "is_retryable": error.get("is_retryable") is True and error.get("outcome_is_known") is True,
+            }
     previous = row.result_json or {}
     if final_text and previous.get("final_text") == final_text and previous.get("progress_card_status"):
         payload["progress_card_status"] = previous["progress_card_status"]
@@ -863,17 +897,22 @@ async def _mark_unknown(
 
 
 async def _finish(
-    db: AsyncSession, row: NexusRun, *, status: str, error_code: str
+    db: AsyncSession, row: NexusRun, *, status: str, error_code: str, retryable: bool = False
 ) -> None:
-    """Store a terminal or unknown local state without inventing a remote result."""
+    """Persist known admission failures for subsequent reads without saving private error bodies."""
 
     await db.refresh(row)
-    if row.status == "cancelled":
-        # A cancellation accepted by NexusPilot stays terminal even if a late
-        # stream error or frame arrives from the old execution.
+    if row.status == "cancelled" or (row.status == "succeeded" and answer_text(row)):
+        # A late transport error must not overwrite a result recovered by a reader.
         return
     row.status = status
     row.error_code = error_code
+    if status == "failed" and error_code in PUBLIC_NEXUS_MESSAGES:
+        row.result_json = {**(row.result_json or {}), "error": {
+            "error_code": error_code, "error_type": "request_error",
+            "public_message": PUBLIC_NEXUS_MESSAGES[error_code],
+            "is_retryable": retryable, "outcome_is_known": True,
+        }}
     if status != "unknown":
         row.completed_at = datetime.now(UTC)
     await db.commit()

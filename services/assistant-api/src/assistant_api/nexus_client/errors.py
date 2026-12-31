@@ -48,6 +48,51 @@ class NexusConflictError(NexusError):
     code = "nexus_conflict"
 
 
+class NexusContextWindowError(NexusInvalidRequestError):
+    """The selected model cannot accept this input plus its reserved output."""
+
+    code = "model_context_window_exceeded"
+    public_message = "这次要读的内容太长了，请缩短资料或分开提问。"
+
+
+class NexusWindowConfigurationError(NexusError):
+    """A routed model is missing the window needed to decide whether it can receive input."""
+
+    code = "model_context_window_unconfigured"
+    public_message = "助手的模型设置尚未就绪，请稍后再试。"
+
+
+# Only these public reasons can identify a routing refusal. An unclassified
+# gateway failure could have occurred after dispatch and must stay uncertain.
+ADMISSION_MESSAGES = {
+    "provider_not_configured": "暂时没有可用的模型，请稍后再试。",
+    "model_not_allowed": "当前应用没有使用这个模型的权限。",
+    "unsupported_capability": "当前模型暂不支持这项请求，请换个方式提问。",
+    "rate_limited": "请求较多，请稍后再试。",
+    "budget_exceeded": "助手的使用额度已用完，请联系管理员。",
+    "insufficient_quota": "助手的使用额度已用完，请联系管理员。",
+}
+
+
+class NexusAdmissionError(NexusError):
+    """Preserve a recognized refusal without copying private upstream messages."""
+
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
+        """Allow the caller to offer a later retry only for a temporary refusal."""
+        super().__init__(ADMISSION_MESSAGES[code], code=code)
+        self.retryable = retryable and code in {"rate_limited", "provider_not_configured"}
+
+
+PUBLIC_NEXUS_MESSAGES = {
+    **ADMISSION_MESSAGES,
+    NexusAuthError.code: "助手的连接凭据已失效，请联系管理员。",
+    NexusPermissionError.code: "助手没有执行这项操作的权限，请联系管理员。",
+    NexusConflictError.code: "请求状态有变化，请先查看原结果。",
+    NexusContextWindowError.code: NexusContextWindowError.public_message,
+    NexusWindowConfigurationError.code: NexusWindowConfigurationError.public_message,
+}
+
+
 class NexusTimeoutError(NexusError):
     """A deadline expired with an unknown remote outcome."""
 
@@ -80,6 +125,15 @@ class NexusMemoryError(NexusError):
         super().__init__('记忆操作未完成：请根据当前状态刷新或重试。', code=code)
         self.status_code = status_code
         self.retryable = status_code == 503
+
+
+def public_nexus_message(error: NexusError) -> str:
+    """Use only local wording in HTTP and streamed failures, including during gateway restarts."""
+    if isinstance(error, NexusMemoryError):
+        return str(error)
+    if isinstance(error, NexusTimeoutError):
+        return "等待时间较长，请先查看原结果，避免重复提交。"
+    return PUBLIC_NEXUS_MESSAGES.get(error.code, "这次请求未能完成，请稍后再试。")
 
 
 STATUS_MAP: dict[int, type[NexusError]] = {

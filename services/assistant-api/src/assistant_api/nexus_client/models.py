@@ -5,14 +5,13 @@ The running NexusPilot server is the source of truth for this module. It uses
 user while authenticating the run. There is no principal-resolution endpoint
 and no caller-supplied user id in any request body.
 
-Provider/model bindings are an explicit current API requirement. They live in
-this service's deployment configuration and are never exposed to clients.
+Ordinary workflows either inherit the authenticated application's settings or
+request the platform default. No provider or physical model comes from a user.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -39,15 +38,16 @@ class UpstreamModel(BaseModel):
 
 
 class RunCreateRequest(StrictRequest):
-    """Current App Run creation accepts only the objective."""
+    """Older deployments accept only the objective. New ones can exclude all native tools."""
 
     user_request: str = Field(min_length=1, max_length=100_000)
+    capabilities: list[str] | None = Field(default=None, max_length=0)
 
 
 class RunView(UpstreamModel):
     """The subset of RunRead needed locally; the remote principal id is ignored."""
 
-    run_id: str
+    run_id: str = Field(min_length=1)
     status: RemoteRunStatus
     created_at: datetime | None = None
 
@@ -59,6 +59,7 @@ class WorkflowCreateRequest(StrictRequest):
     workflow_version: Literal["1.0.0"] = "1.0.0"
     execution_profile: Literal["general_tools_v1"] = "general_tools_v1"
     idempotency_key: str = Field(min_length=8, max_length=128)
+    model: Literal["default"] | None = None
     review_policy: Literal["always", "on_verification_failure", "never"] = "never"
     application_response_mode: Literal["standard", "caller_processed"] = "standard"
     application_native_tools_enabled: bool = True
@@ -72,8 +73,8 @@ class WorkflowCreateRequest(StrictRequest):
 class WorkflowView(UpstreamModel):
     """Workflow identity and status; other summary fields are deliberately ignored."""
 
-    workflow_execution_id: str
-    run_id: str
+    workflow_execution_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
     status: str
     completed_at: datetime | None = None
 
@@ -81,8 +82,8 @@ class WorkflowView(UpstreamModel):
 class WorkflowResultView(UpstreamModel):
     """Terminal result, including the public final text when one exists."""
 
-    workflow_execution_id: str
-    run_id: str
+    workflow_execution_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
     status: RemoteWorkflowStatus
     final_output: dict | None = None
     error: dict | None = None

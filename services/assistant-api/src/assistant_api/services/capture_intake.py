@@ -86,22 +86,31 @@ async def worker_tick(app) -> bool:
 
 
 async def reconcile_abandoned(app, db, now: datetime) -> None:
-    """Recover a known workflow read-only, or mark an interrupted dispatch as unknown."""
+    """Read the saved Run even when a gateway restart lost the first workflow event."""
     settings = app.state.settings
     cutoff = now - max(RECONCILE_DELAY, timedelta(milliseconds=settings.nexus_business_wall_time_limit_ms))
     row = await db.scalar(select(NexusRun).where(
         or_(NexusRun.status.in_(['pending', 'running']),
-            and_(NexusRun.status == 'unknown', NexusRun.workflow_execution_id.is_not(None))),
+            and_(NexusRun.status == 'unknown', NexusRun.nexus_run_id.is_not(None))),
         NexusRun.capture_dispatch_started_at <= cutoff, NexusRun.capture_lease_expires_at <= now,
     ).order_by(NexusRun.capture_lease_expires_at, NexusRun.local_run_id).limit(1))
     if row is None or run_service.observing_workflow(row.local_run_id):
         return
     user = await db.get(User, row.user_id)
-    if row.workflow_execution_id and user and user.status == 'active':
+    if row.nexus_run_id and user and user.status == 'active':
         # Space out subsequent polls and let other stalled captures reconcile.
         row.capture_lease_expires_at = now + RECONCILE_DELAY
         await db.commit()
         await run_service.refresh_run(db, app.state.nexus_client, user=user, row=row)
+        if not row.workflow_execution_id and row.status in {'pending', 'running'}:
+            # A transport failure does not prove that no work started. Keep the
+            # Run and its next read time, but never let this worker submit it again.
+            await db.execute(update(NexusRun).where(
+                NexusRun.local_run_id == row.local_run_id, NexusRun.workflow_execution_id.is_(None),
+                NexusRun.status.in_(['pending', 'running']),
+            ).values(status='unknown', error_code='capture_dispatch_unknown')
+                .execution_options(synchronize_session=False))
+            await db.commit()
     elif row.status in {'pending', 'running'}:
         await db.execute(update(NexusRun).where(
             NexusRun.local_run_id == row.local_run_id,

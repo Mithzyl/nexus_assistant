@@ -1,6 +1,6 @@
 """Public intake failures aligned with Nexus WorkflowErrorRead, without raw exceptions."""
 from assistant_api.core.errors import AssistantError
-from assistant_api.nexus_client.errors import NexusError
+from assistant_api.nexus_client.errors import PUBLIC_NEXUS_MESSAGES, NexusContextWindowError, NexusError
 from assistant_api.nexus_client.models import WorkflowErrorRead
 
 
@@ -33,6 +33,12 @@ def public_failure(row=None, exc=None) -> dict:
             is_retryable=bool(getattr(exc, "retryable", False)) if known else False,
             outcome_is_known=known,
         ).model_dump()
+    if error["error_code"] in PUBLIC_NEXUS_MESSAGES and outcome == "failed":
+        error["public_message"] = PUBLIC_NEXUS_MESSAGES[error["error_code"]]
+    if error["error_code"] == NexusContextWindowError.code and outcome != "unknown":
+        error.update(public_message=NexusContextWindowError.public_message, outcome_is_known=True,
+                     is_retryable=False, error_type="request_error")
+        status = outcome = "failed"
     from assistant_api.services.operation_intake import write_summary
     pending = write_summary(row) if row is not None else {"write_state": "uncertain", "applied_receipts": []}
     flow = ((row.context_json or {}).get("api_flow") or {}) if row is not None else {}

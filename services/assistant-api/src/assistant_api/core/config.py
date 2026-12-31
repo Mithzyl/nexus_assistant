@@ -51,7 +51,8 @@ class Settings(BaseSettings):
     )
     nexus_request_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     nexus_stream_timeout_seconds: float = Field(default=300.0, gt=0, le=900)
-    # Nexus resolves the model for the authenticated application.
+    # Leave both selection fields absent until the platform routing API is available.
+    nexus_use_platform_default: bool = False
     nexus_workflow_name: Literal["general_agent"] = "general_agent"
     nexus_workflow_version: Literal["1.0.0"] = "1.0.0"
     nexus_execution_profile: Literal["general_tools_v1"] = "general_tools_v1"

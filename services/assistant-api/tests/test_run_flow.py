@@ -31,8 +31,8 @@ async def _local_run(harness, key: str) -> NexusRun:
 async def test_run_request_has_no_client_identity_and_uses_current_workflow_body(harness):
     """Only user_request crosses the wire; owner comes from the trusted header.
 
-    The current NexusPilot general-agent API requires explicit role bindings. They
-    are assistant-api deployment configuration, never client input or response data.
+    The compatibility request omits both selectors so older deployments
+    continue to resolve their configured application binding.
     """
 
     response = await create_ask(harness, token=harness.token_a, key="run-key-0001")
@@ -51,7 +51,7 @@ async def test_run_request_has_no_client_identity_and_uses_current_workflow_body
     assert workflow_body["stream"] is True
     assert workflow_body["review_policy"] == "never"
     assert "agent_profile" not in workflow_body
-    assert {"role_bindings", "reasoning"}.isdisjoint(workflow_body)
+    assert {"role_bindings", "reasoning", "model"}.isdisjoint(workflow_body)
     assert "user_id" not in json.dumps(workflow_body)
     assert "principal_id" not in json.dumps(workflow_body)
 
@@ -81,10 +81,14 @@ async def test_duplicate_submit_replays_without_a_second_run(harness):
 
 
 async def test_same_key_with_different_text_is_rejected(harness):
-    """A reused key must never silently return another question's run."""
+    """Reject a changed question while the original workflow is still running."""
 
+    # Keep the first answer pending so the conflict check cannot race a
+    # terminal write on the test database's single in-memory connection.
+    harness.fake.auto_complete_workflow = False
     first = await create_ask(harness, token=harness.token_a, key="run-key-conflict")
     assert first.status_code == 202
+    assert first.json()["workflow_execution_id"] == "wf_remote_1"
 
     different = await create_ask(
         harness, token=harness.token_a, key="run-key-conflict",
@@ -93,6 +97,7 @@ async def test_same_key_with_different_text_is_rejected(harness):
     assert different.status_code == 409, different.text
     assert different.json()["error"]["code"] == "idempotency_conflict"
     assert len(run_create_calls(harness)) == 1
+    assert harness.fake.workflow_seq == 1
 
 
 async def test_cancel_updates_only_the_local_projection(harness):

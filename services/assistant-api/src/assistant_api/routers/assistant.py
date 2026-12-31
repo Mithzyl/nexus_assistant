@@ -28,6 +28,7 @@ from assistant_api.core.deps import (
 from assistant_api.core.errors import ConflictError
 from assistant_api.models import NexusRun, UserAsk
 from assistant_api.nexus_client import NexusError, SseEvent
+from assistant_api.nexus_client.errors import public_nexus_message
 from assistant_api.services import ai_tasks, run_service
 from assistant_api.services.memory_service import search_memory
 from assistant_api.services.memory_repository import for_session
@@ -287,7 +288,7 @@ async def stream_ask_events(
     factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
 
     async def event_source():
-        """Yield forwarded frames and persist progress with a fresh session."""
+        """Forward committed progress and return a local message if the subscription fails."""
 
         terminal_seen: str | None = None
         try:
@@ -323,7 +324,7 @@ async def stream_ask_events(
                     error_code=exc.code,
                 )
             body = json.dumps(
-                {"code": exc.code, "message": str(exc), "retryable": exc.retryable},
+                {"code": exc.code, "message": public_nexus_message(exc), "retryable": exc.retryable},
                 ensure_ascii=False,
             )
             yield f"event: assistant.error\ndata: {body}\n\n"

@@ -73,7 +73,7 @@ async def test_resume_sends_the_last_event_id_upstream(harness):
 
 
 async def test_rejected_stream_becomes_an_explicit_error_frame(harness):
-    """A refused subscription must not look like a finished run."""
+    """A refused subscription keeps its cursor without disclosing the upstream denial text."""
 
     # Seed the state a background observer has already reached: the opening
     # frame is committed. This removes the observer/HTTP race from the assertion
@@ -111,6 +111,7 @@ async def test_rejected_stream_becomes_an_explicit_error_frame(harness):
     assert response.status_code == 200
     assert "event: assistant.error" in response.text
     assert "nexus_permission_denied" in response.text
+    assert "stream refused" not in response.text
 
     row = await _row(harness, local_run_id)
     assert row.status == "running"

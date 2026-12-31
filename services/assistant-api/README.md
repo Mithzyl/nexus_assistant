@@ -451,13 +451,28 @@ API 和统一 worker 需要加载相同版本；不需要新增定时器，也�
 `ASSISTANT_NEXUS_BUSINESS_MAX_MODEL_CALLS` 默认 24（1–64），
 `ASSISTANT_NEXUS_BUSINESS_WALL_TIME_LIMIT_MS` 默认 600000（最多 10 分钟）。
 预算在任务创建时保存并传入 Nexus，由同一个 Agent 使用，终答也计一次调用。
-Assistant 的工作流请求由 Nexus 按 `personal_assistant` 的 App 配置选定模型。
-Nexus 在创建工作流时保存该绑定，重连或查询同一运行继续使用原绑定。
+Assistant 将主对话交给 Nexus 的 `personal_assistant` 应用。模型由 Nexus 选择，重连按原运行编号查询。
 普通非业务调用保留原默认；Assistant 不自行创建下一轮 Agent 或强制改为回答。
 运行验证状态见[当前接口与 AI 调用说明](../../docs/backend-integration/27-接口复核与AI业务调用说明.md)。
 
 本次验证使用内存 SQLite 和 mock 地点供应商，仅执行新增
 `tests/test_place_lookup.py` 中的定向检查，不作为真实供应商、浏览器地图或生产业务验收。
+
+## Nexus 应用迁移
+
+依据 [Nexus 6752db5 的应用接口说明](https://github.com/Mithzyl/llm_nexus_pilot/blob/6752db5902cad0f97ed75833f098b3aadc869f29/docs/implementation/personal-assistant-app-integration.md#L3-L44)。
+Nexus 的 0053 至 0056 迁移由平台维护方执行。下面的配置只影响 Assistant 后续发出的请求，不要求修改 Assistant 数据表或客户端。
+
+| Assistant 服务端配置 | 主对话的请求和影响 |
+| --- | --- |
+| `ASSISTANT_NEXUS_USE_PLATFORM_DEFAULT=false`（默认） | 省略 `model`、`role_bindings` 和 `capabilities`。旧凭据在 Nexus 保留绑定时沿用原模型和推理设置。新版平台应用密钥或无旧绑定时由平台默认选择。 |
+| `ASSISTANT_NEXUS_USE_PLATFORM_DEFAULT=true` | 工作流显式传 `model="default"`，不传具体供应商、角色绑定或推理强度。旧应用专属绑定不再生效。禁用原生工具的正文回调任务创建 Run 时同时发送 `capabilities=[]`，继续由 Assistant 校验和执行业务操作。 |
+
+1. 确认 Nexus API 与工作进程均已支持新版请求。新密钥需要属于当前应用，允许 `ecosystem` 接口、`execute` 和 `read` 权限。沿用 `ASSISTANT_NEXUS_APPLICATION_TOKEN`，保持应用标识及外部账号编号不变。另核对回调地址 `/internal/nexus/agent-responses` 和独立回调凭据。平台默认目标必须在应用的允许范围内。
+2. 保留 Assistant 自有记忆和业务权限。运维摘要使用[独立运维账号与执行凭据](#采集告警与-ai-摘要)，不能替换为业务应用密钥。
+3. 在隔离账号验证单次创建、正文回调、断线读回、权限拒绝与限流。确认旧运行仍可读取后再切换。若需恢复旧绑定，除关闭相应选项外，还要确认旧凭据仍获授权且平台保留原绑定。切换前已提交的工作流只查原结果。
+
+当 Nexus 明确拒绝请求时，Assistant 区分权限、模型配置、限流、额度和输入过长。已有运行编号但未收到首帧时，先按原账号读取 `GET /api/v1/app/runs/{run_id}/agent-workflow`。取得工作流编号后读取 `GET /api/v1/app/agent-workflows/{workflow_execution_id}/result` 并核对两个编号。若最终结果暂不可读，保留原编号供下次查询。仅在本地仍为 `pending` 且运行诊断明确显示尚未创建工作流时，才可按原幂等键发起首次执行。
 
 ## 边界
 
@@ -465,13 +480,12 @@ Nexus 在创建工作流时保存该绑定，重连或查询同一运行继续�
   应用用户；旧的 `nexus_identity_links` 不再是运行前置条件。
 - 请求体里没有 `user_id` / `principal_id`；身份只来自会话令牌，外发时写入
   `X-Application-Id` + `X-External-User-Id`，由当前 NexusPilot 创建/解析应用用户。
-- 工作流使用当前 `general_agent` / `1.0.0` / `general_tools_v1` 定义；`role_bindings`
-  是 assistant-api 的服务端配置，客户端不可见、不可改。
+- 工作流使用 `general_agent` / `1.0.0` / `general_tools_v1`。网页和手机客户端均不指定模型或凭据。
 - 工具回调使用当前 `RemoteToolAdapter` 的扁平 envelope：`tool_execution_id`、`application_id`、
   `external_user_id`、`tool_name`、`tool_version`、`arguments`。身份由 NexusPilot 从持久化 Run
   写入，不在模型参数里；`tool_execution_id` 是幂等键。返回值只含 `items` + `next_cursor`。
-- 工作流首帧返回后 PA 立即 202；后台消费 SSE 到终态，并只持久化 `final_output.final_text`。
-- 创建 Run/工作流启动超时记为 `unknown`，不自动重试：远端可能已经建好了。
+- `/asks` 在收到首帧后返回 202。随手记在本地入队后返回 202。问助手保留原有同步和流式回复方式。
+- 运行受理结果未知时标为 `unknown`，保留已经保存的业务回执。读取到终答后再公布成功状态。
 - 当前数据库：SQLite + SQLAlchemy/aiosqlite。新增表/列通过
   `scripts/migrate_sqlite.py` 管理。
 - 记忆召回失败返回 5xx，不返回空列表——"没有"和"查不到"必须能区分。

@@ -95,6 +95,44 @@ async def test_stream_reports_invalid_final_answer_without_losing_saved_write(ha
     assert await count_schedules(h) == original_count + 1
 
 
+async def test_window_rejection_survives_refresh_and_keeps_prior_write(harness, monkeypatch):
+    """Expose a known window failure in the stream and history while preserving a confirmed write."""
+    from assistant_api.nexus_client.models import WorkflowResultView
+
+    h = harness
+    code = "model_context_window_exceeded"
+
+    async def failed_result(user_id, workflow_id):
+        """Return the public terminal error for the current fixture workflow."""
+        return WorkflowResultView(workflow_execution_id=workflow_id, run_id="run_remote_1",
+            status="failed", error={"error_code": code, "outcome_is_known": True})
+
+    monkeypatch.setattr(h.app.state.nexus_client, "get_workflow_result", failed_result)
+    hold(h)
+    task = asyncio.create_task(h.client.post('/api/v1/matters/intake/stream', headers=auth(h.token_a),
+        json={'text': '安排日程', 'idempotency_key': 'oversized-continuation-001'}))
+    try:
+        for _ in range(150):
+            if h.fake.workflow_seq:
+                break
+            await asyncio.sleep(0.02)
+        receipt = await callback(h, 1, create_proposal('隔离会议', datetime(2041, 4, 9, 2, tzinfo=UTC)), 'meeting')
+        assert receipt['execution_status'] == 'succeeded'
+    finally:
+        h.fake.release_workflow()
+        response = await asyncio.wait_for(task, 5)
+    frame = next(block for block in response.text.split('\n\n') if block.startswith('event: error\n'))
+    failure = json.loads(frame.splitlines()[1].removeprefix('data: '))
+    history = (await h.client.get('/api/v1/matters/intake', headers=auth(h.token_a))).json()
+    saved = next(row for row in history if row['local_run_id'] == failure['local_run_id'])
+    for projected in (failure, saved):
+        assert projected['error']['error_code'] == code
+        assert '分开提问' in projected['error']['public_message']
+        assert projected['error']['outcome_is_known'] and not projected['error']['is_retryable']
+        assert projected['pending_context']['write_state'] == 'applied'
+        assert projected['pending_context']['applied_receipts'][0]['operation_id'] == 'create_schedule'
+
+
 async def count_schedules(h):
     """Count the actual isolated account's schedule rows after commit or rollback."""
     async with h.app.state.session_factory() as db:
