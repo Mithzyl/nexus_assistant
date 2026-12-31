@@ -248,3 +248,44 @@ async def test_task_clock_does_not_break_static_instructions_or_catalog_prefix(h
     instructions = workflow_configuration(a)['application_protocol_instructions']
     assert instructions == workflow_configuration(b)['application_protocol_instructions']
     assert '次年' in instructions and '跨年' not in b['current_message']['text']
+
+
+async def test_chat_prompt_uses_map_only_when_it_helps_the_current_task(harness):
+    """Guard the map, reminder and location follow-up rules in the actual chat instructions."""
+    catalog = OperationCatalog(harness.app)
+    flow = {**index_flow(), 'text': '就用城南那家。', 'reply_to_run_id': 'earlier-run'}
+    context = model_context(flow, catalog)
+    instructions = workflow_configuration(context)['application_protocol_instructions']
+    assert '查地址、问怎么走或明确要看地图' in instructions
+    assert 'search_place_candidates' in instructions
+    assert '终答cards引用本次返回的card_id' in instructions
+    assert '日程开始时间、截止时间与提醒时间分别标注' in instructions
+    assert '纯记事、线上安排和只问时间时不查地图' in instructions
+    assert '只核对回复补充或改变的地点' in instructions
+    assert '地点已经确认、用户跳过或已有信息足够时不再问' in instructions
+    assert '合并到同一个追问' in instructions
+    assert len(instructions) <= 16000
+    capture_context = model_context({**index_flow(), 'entry_mode': 'async_capture'}, catalog)
+    capture_instructions = workflow_configuration(capture_context)['application_protocol_instructions']
+    assert '不能自行接受冲突' in capture_instructions
+    assert len(capture_instructions) <= 16000
+
+
+async def test_location_prompt_reaches_nexus_with_available_operations(harness):
+    """Verify that a new chat actually sends the location guidance with usable map operations."""
+    from conftest import auth
+
+    catalog = OperationCatalog(harness.app)
+    for name in ('search_place_candidates', 'lookup_map_point', 'save_timeline_route_card', 'save_multi_route_map_card'):
+        assert name in catalog.operations
+    harness.fake.final_text = json.dumps({'decision': 'answer', 'answer': '可以先核对地点。', 'cards': []})
+    response = await harness.client.post('/api/v1/matters/intake', headers=auth(harness.token_a),
+        json={'text': '从中山路到人民广场怎么走？', 'idempotency_key': 'map-prompt-request-001'})
+    assert response.status_code == 200
+    workflows = [json.loads(call['body']) for call in harness.fake.calls
+                 if call['method'] == 'POST' and call['path'].endswith('/agent-workflows')]
+    assert len(workflows) == 1
+    rules = workflows[0]['application_protocol_instructions']
+    assert '查地址、问怎么走或明确要看地图' in rules
+    assert '不得编造折线' in rules and '不虚构耗时' in rules
+    assert '只核对回复补充或改变的地点' in rules

@@ -394,6 +394,17 @@ def test_uncertain_subsequent_write_preserves_earlier_saved_receipt():
         {'operation_id': 'create_schedule', 'summary': '创建评审日程'}]}
 
 
+def test_reply_candidate_keeps_chat_protocol_prefix_and_restricts_final_schema():
+    """Keep reply handling instructions cacheable while a reply disposition requires a candidate."""
+    from assistant_api.services.operation_intake import workflow_configuration
+
+    ordinary = workflow_configuration({'api_operations': []})
+    reply = workflow_configuration({'api_operations': [], 'reply_to_run_id': 'sample-parent'})
+    assert ordinary['application_protocol_instructions'] == reply['application_protocol_instructions']
+    assert 'pending_reply_disposition' not in ordinary['final_output_schema']['properties']
+    assert 'pending_reply_disposition' in reply['final_output_schema']['properties']
+
+
 async def test_intake_sends_local_calendar_time_with_fixed_nexus_system_rules(harness, monkeypatch):
     """Capture the real workflow request and save the fixed model's cross-year date in isolation."""
     from zoneinfo import ZoneInfo

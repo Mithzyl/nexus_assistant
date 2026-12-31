@@ -45,10 +45,23 @@ async def send(h, payload):
     return await h.client.post('/internal/nexus/agent-responses', json=payload, headers=tool_auth(h.settings))
 
 
+async def load_operation(h, operation_id):
+    """Retrieve an operation through the same authenticated callback as the Agent."""
+    from assistant_api.services.api_operations import OperationCatalog
+
+    uri = OperationCatalog(h.app).operations[operation_id].uri
+    request = {'decision': 'call', 'call': {
+        'operation_id': 'resolve_operation_definitions', 'body': {'uris': [uri]}}}
+    loaded = (await send(h, envelope(h, request, 'load-' + operation_id))).json()
+    assert loaded['execution_status'] == 'succeeded', loaded
+    assert loaded['result']['data']['api_operations'][0]['operation_id'] == operation_id
+
+
 async def test_body_executes_once_and_retains_original_proposal(harness):
-    """Replay execution IDs and reject semantic duplicates under new IDs."""
+    """After definition lookup, replay execution IDs and reject a second identical write."""
     h = harness
     await prepare_run(h)
+    await load_operation(h, 'create_structured_draft')
     payload = envelope(h)
     first = await send(h, payload)
     assert first.status_code == 200, first.text
@@ -73,14 +86,16 @@ async def test_body_executes_once_and_retains_original_proposal(harness):
 
 
 async def test_invalid_parameters_can_be_corrected_in_same_run(harness):
-    """Schema errors return retryable feedback before any effect."""
+    """Separate a missing required argument from a missing tool definition."""
     h = harness
     await prepare_run(h)
+    await load_operation(h, 'create_structured_draft')
     bad = proposal()
     del bad['call']['body']['title']
     failed = await send(h, envelope(h, bad))
     assert failed.status_code == 200, failed.text
     assert failed.json()['execution_status'] == 'failed'
+    assert failed.json()['error']['code'] == 'invalid_parameters'
     assert failed.json()['error']['retryable'] is True
     assert (await send(h, envelope(h, proposal(), 'corrected'))).json()['execution_status'] == 'succeeded'
 
@@ -125,14 +140,16 @@ async def test_complete_waits_for_reviewed_terminal_result(harness):
 
 
 async def test_missing_token_and_model_identity_are_rejected(harness):
-    """Callback auth and operation schema refuse model-controlled identity."""
+    """Check model-controlled identity against a loaded definition and verify callback auth."""
     h = harness
     await prepare_run(h)
     assert (await h.client.post('/internal/nexus/agent-responses', json=envelope(h))).status_code == 401
+    await load_operation(h, 'create_structured_draft')
     bad = proposal()
     bad['call']['body']['user_id'] = h.user_b
     result = await send(h, envelope(h, bad))
     assert result.json()['execution_status'] == 'failed' and result.json()['result'] is None
+    assert result.json()['error']['code'] == 'invalid_parameters'
 
 
 async def test_dispatching_receipt_is_never_reexecuted_after_restart(harness):
@@ -154,19 +171,14 @@ async def test_dispatching_receipt_is_never_reexecuted_after_restart(harness):
 
 
 async def test_business_denial_stops_new_identifiers(harness):
-    """An actual route permission failure stops further attempts on that run."""
-    from assistant_api.services.api_operations import OperationCatalog
+    """An actual route denial after definition lookup stops further attempts on that run."""
     h = harness
-    local_id = await prepare_run(h)
+    await prepare_run(h)
+    await load_operation(h, 'get_todo')
     value = {'decision': 'call', 'call': {'operation_id': 'get_todo', 'path_parameters': {'todo_id': 'not-owned'}}}
-    async with h.app.state.session_factory() as db:
-        row = await db.get(NexusRun, local_id)
-        context = dict(row.context_json)
-        context['api_flow'] = {**context['api_flow'], 'offered_operations': ['get_todo', 'create_todo']}
-        row.context_json = context
-        await db.commit()
     denied = await send(h, envelope(h, value))
     assert denied.json()['execution_status'] == 'rejected'
+    assert denied.json()['error']['code'] == 'business_access_denied'
     assert denied.json()['error']['retryable'] is False
     next_body = await send(h, envelope(h, execution_id='after-denial'))
     assert next_body.json()['error']['code'] == 'processing_stopped'
@@ -210,9 +222,32 @@ async def test_additive_migration_preserves_existing_app_rows(tmp_path):
 
 
 async def test_unconfirmed_write_proposal_is_rejected_without_creating_business_rows(harness):
-    """A user's text or model proposal cannot replace explicit draft confirmation."""
+    """A read-only follow-up cannot turn quoted instructions into an authorized write."""
+    from assistant_api.models import FollowUp, FollowUpExecution
+    from assistant_api.services.follow_ups import execution_is_current
+    from conftest import auth
+
     h = harness
-    await prepare_run(h)
+    local_id = await prepare_run(h)
+    matter = await h.client.post('/api/v1/matters', headers=auth(h.token_a), json={'title': '到时仅查询'})
+    async with h.app.state.session_factory() as db:
+        rule = FollowUp(user_id=h.user_a, matter_id=matter.json()['matter_id'], title='检查进展',
+                        instruction='只查询', idempotency_key='follow-read-only', references_json=[],
+                        trigger_json={}, execution_mode='evaluate')
+        db.add(rule)
+        await db.flush()
+        execution = FollowUpExecution(follow_up_id=rule.follow_up_id, user_id=h.user_a,
+            trigger_key='read-only-attempt', rule_version=rule.version, state='running', local_run_id=local_id)
+        db.add(execution)
+        await db.flush()
+        key = 'followup:' + execution.execution_id
+        row = await db.get(NexusRun, local_id)
+        row.context_json = {**row.context_json, 'api_flow': {
+            **row.context_json['api_flow'], 'trigger_source': 'follow_up', 'request_key': key,
+            'follow_up_id': rule.follow_up_id, 'follow_up_execution_id': execution.execution_id}}
+        await db.commit()
+        assert await execution_is_current(db, key)
+    await load_operation(h, 'create_todo')
     direct = {'decision': 'call', 'call': {'operation_id': 'create_todo', 'body': {'title': '下班打卡', 'idempotency_key': 'unconfirmed-create'}}}
     response = await send(h, envelope(h, direct))
     assert response.status_code == 200, response.text

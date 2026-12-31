@@ -521,7 +521,7 @@ def workflow_configuration(context: dict) -> dict:
     The first request includes the index, resolver, and the two common schedule input schemas.
     The Agent requests business definitions by URI. The protocol distinguishes
     rolled-back conflicts from unknown writes without choosing the next action.
-    The saved task clock provides the account's local date for model reasoning.
+    The saved task clock and map guidance govern local dates, route presentation and location questions.
     It never loads every application operation or lets the model select credentials.
     """
     definitions = [{k: op[k] for k in ('operation_id', 'method', 'path', 'summary') if k in op}
@@ -546,7 +546,7 @@ def workflow_configuration(context: dict) -> dict:
     instructions += ('\n原始完整JSON正文交由Assistant同步处理；读取返回的实际结果后在同一个Agent继续。'
                      '先阅读operation_index中的简要说明、uri和effect，自行判断需要哪些接口；方法和路径在完整定义中。'
                      '索引已经直接包含在本Agent首轮消息中，看到索引不增加请求，不强制发起search或解析。'
-                     '普通问答直接answer，需求不清楚先ask_user；不为问候、回答或追问而获取业务定义。'
+                     '已有足够事实的普通问答直接answer；仅在需要查询或执行时获取业务定义。'
                      '首轮已提供解析工具和列在bootstrap_operations的接口定义，可直接按这些参数调用；仅当你决定使用尚未加载的业务接口时，'
                      '用decision=call、operation_id=resolve_operation_definitions、body={"uris":["从索引选择的完整uri"]}'
                      '取得完整参数及共享结构，可一次获取本任务需要的多个接口，再自行决定是否调用。'
@@ -585,7 +585,7 @@ def workflow_configuration(context: dict) -> dict:
                      '来源记录服务于内部校验和必要解释，不要为了展示来源主动复述记忆原文或在回答正文塞入所有记忆；'
                      '只有用户询问来源、需要澄清歧义或解释重要安排时才简短说明，确有必要可放进卡片；用户只要文字仍不得补卡。'
                      '语义适用性由你判断，后端检查身份、版本、范围、实际参数并记录解释来源，不证明你的语义推断一定正确。'
-                     '有多个合理地点/习惯、条件冲突或缺少必要信息时先ask_user，提供question及最多6个choices；cards可选，文字请求用cards=[]，选择前不执行依赖该选择的写入。'
+                     '条件冲突或缺少会影响结果的必要信息时先ask_user，提供question及最多6个choices；选择前不执行依赖该选择的写入。'
                      '用户回答后结合原问题与choices解释选择，重新核对当次记忆；不把一次选择自动保存成长期偏好。'
                      '习惯时间需本次具体preference_date，由你判断活动语义是否适用，不要求事项标题逐字相等；修改已有记录只传本次明确改动。'
                      'HTTP成功不代表路线可用，读取data.status、reason_code及实际duration_seconds。'
@@ -615,16 +615,31 @@ def workflow_configuration(context: dict) -> dict:
                      '道路走法由地图供应商计算，你负责选择地点顺序、逐段方式和时间衔接，不虚构耗时。'
                      '卡片里的提醒偏移引用真实秒数字段并使用format=relative_seconds，-900表示提前15分钟，0表示开始时提醒；耗时使用duration_seconds。不得给原始秒数标注分钟或小时，不编造换算后的结果常量。'
                      '所有输出只返回一个完整JSON对象，首字符必须为{，末字符必须为}；不要Markdown、```json或其他代码围栏，尤其最终回答必须原始JSON。')
+    instructions += (
+        '\n【地图、事项日程与地点追问】'
+        '查地址、问怎么走或明确要看地图时，先读关联记录中的已核实地点；需要查询地名、地址时用search_place_candidates，'
+        '仅对用户明确选择的地图坐标用lookup_map_point。需要走法、耗时或出发建议时，读取适用的已保存路线，'
+        '缺少适用路线且起终点及必要条件明确时调用路线测算。仅问地址不测路线。'
+        '用户要看地图或地图能说明实际走法时，有可信数据和可用引用就保存路线卡，终答cards引用本次返回的card_id。'
+        '单条已保存路线用timeline_route，多组可用路线或已保存日程地点用multi_route_map。'
+        '缺少可引用数据时给核实过的地点、路线文字或缺少的条件；不得编造折线或为了出图创建日程。用户只要文字时cards=[]。'
+        '展示事项日程前读取对应记录；日程开始时间、截止时间与提醒时间分别标注，只显示实际返回的时间。'
+        '用关联提醒的trigger_at或待办的reminder_at，不能把开始时间或截止时间当作提醒时间。'
+        '有路线、出门或到达需求才查路线并说明建议时间，纯记事、线上安排和只问时间时不查地图。'
+        '续接明确的追问回复时沿用确认过的条件，只核对回复补充或改变的地点，核对后继续原任务。'
+        '只有缺少地点会影响路线、到达提醒或准确保存，且能核对的记录和搜索候选仍无法确定时才问。'
+        '优先给两个或三个已核实的选项；有其他必要条件时合并到同一个追问。'
+        '地点已经确认、用户跳过或已有信息足够时不再问；能继续的部分先完成，无法继续的部分说明缺什么。'
+    )
     if context.get('entry_mode') == 'async_capture' or context.get('capture_review'):
         instructions += ('\n本条为后台随手记。如果缺少信息或发生已确认未写入的时间冲突，用ask_user说明并给可选方案。'
                          '不能自行接受冲突或改动其他安排。用户选择改期后仍必须使用正常业务接口重新执行真实冲突检查；'
                          '如新时段也冲突，再次询问。未经重新校验的备选时段只能作为建议。')
-    if context.get('pending_reply') or context.get('reply_to_run_id'):
-        instructions += ('\npending_reply或reply_to_run_id给出候选原消息。先判断current_message是否在回答它；'
-                         '只有明确在回答时才可把原用户任务与本次回复合并并执行。'
-                         '独立新话题只处理current_message；有歧义就追问，不执行依赖该判断的写入。'
-                         '终答中通过pending_reply_disposition报告判断，answered为明确回答旧追问，'
-                         'new_topic为独立新话题，无法判断则省略该字段。')
+    instructions += ('\n仅当输入含pending_reply或reply_to_run_id时，先判断current_message是否在回答候选原消息。'
+                     '只有明确在回答时才可把原用户任务与本次回复合并并执行。'
+                     '独立新话题只处理current_message；有歧义就追问，不执行依赖该判断的写入。'
+                     '此时可在终答中通过pending_reply_disposition报告判断，answered为明确回答旧追问，'
+                     'new_topic为独立新话题；无法判断或没有候选原消息时省略该字段。')
     if len(instructions) > 16000:
         raise AssistantError('caller_protocol_too_large', '本次接口说明超出平台限制。', 422)
     return {'application_response_mode': 'caller_processed',
