@@ -130,81 +130,130 @@ async def message_history(db, user, text: str, continuation_run_id: str | None,
                           matter_id: str | None = None, *,
                           ignore_pending_reply: bool = False,
                           pending_reply: dict | None = None, include_recent: bool = True,
-                          exclude_run_id: str | None = None, source_priority: list[str] | None = None) -> list[dict]:
-    """Select up to five whole turns; expose relevance order for the final model-input budget."""
-    rows = list(await db.scalars(select(NexusRun).where(
+                          exclude_run_id: str | None = None, source_priority: list[str] | None = None,
+                          protected_ids: list[str] | None = None) -> list[dict]:
+    """Read two recent turns, the explicit parent and bounded backlog with current privacy choices.
+
+    Historic runs without an event remain eligible as neighbors and explicit parents.
+    Sequence holes do not make later terminal events eligible as backlog.
+    """
+    from sqlalchemy import and_, func
+    from assistant_api.models.conversation_memory import ConversationMemoryAccount, ConversationMemoryEvent
+
+    flow_json = NexusRun.context_json['api_flow']
+    origin = flow_json['trigger_source'].as_string()
+    completed = func.coalesce(NexusRun.completed_at, NexusRun.created_at)
+    query = select(NexusRun).where(
         NexusRun.user_id == user.user_id, NexusRun.purpose == matter_plan.PURPOSE,
-        NexusRun.context_json['api_internal'].as_boolean().is_not(True),
-        NexusRun.local_run_id != exclude_run_id if exclude_run_id else True,
-    ).order_by(NexusRun.created_at.desc(), NexusRun.local_run_id.desc()).limit(30)))
-    if continuation_run_id and not any(r.local_run_id == continuation_run_id for r in rows):
+        NexusRun.status == 'succeeded', NexusRun.context_json['api_internal'].as_boolean().is_not(True),
+        origin.is_(None) | (origin == 'chat'))
+    if exclude_run_id:
+        query = query.where(NexusRun.local_run_id != exclude_run_id)
+    if matter_id:
+        query = query.where(flow_json['matter_id'].as_string() == matter_id)
+    selected = {}
+    protected = set()
+    pending_id = (pending_reply or {}).get('source_run_id')
+
+    def include(row, *, explicit=False):
+        """Include one public turn and keep an active reply in exactly one input field."""
+        if row.local_run_id == pending_id:
+            return False
+        saved = response_for(row)
+        if saved['outcome'] not in {'answer', 'draft', 'needs_clarification'}:
+            return False
+        if not explicit and ignore_pending_reply and saved['outcome'] == 'needs_clarification':
+            return False
+        if explicit and saved.get('reply_state') in {'resolved', 'cancelled'}:
+            raise ConflictError('intake_reply_closed', '这条追问已结束，请发送新的输入。')
+        selected[row.local_run_id] = (row, saved)
+        return True
+
+    event_link = and_(ConversationMemoryEvent.user_id == NexusRun.user_id,
+                      ConversationMemoryEvent.local_run_id == NexusRun.local_run_id)
+    if include_recent:
+        neighbors = query.outerjoin(ConversationMemoryEvent, event_link).order_by(
+            ConversationMemoryEvent.memory_event_sequence.desc(), completed.desc(), NexusRun.local_run_id.desc())
+        stream = await db.stream_scalars(neighbors.execution_options(yield_per=8))
+        try:
+            neighbor_count = 0
+            async for row in stream:
+                if row.local_run_id == pending_id or include(row):
+                    neighbor_count += 1
+                    protected.add(row.local_run_id)
+                    if neighbor_count == 2:
+                        break
+        finally:
+            await stream.close()
+    if continuation_run_id:
         parent = await get_conversation_run(db, user.user_id, continuation_run_id)
         if parent is None:
             raise NotFoundError('intake_result_not_found', '原消息不存在或无权使用。')
-        rows.append(parent)
-    terms = intake_history.history_terms(text)
-    cutoff = datetime.now(UTC) - timedelta(minutes=30)
-    selected, recent, lexical = [], [], []
-    for row in rows:
-        context = row.context_json or {}
-        flow = context.get('api_flow') or {}
-        explicit = row.local_run_id == continuation_run_id
-        historical_matter = flow.get('matter_id')
-        if matter_id and historical_matter and historical_matter != matter_id:
-            if explicit:
-                raise ConflictError('continuation_matter_mismatch', '原消息属于其他事项，不能用于当前安排。')
-            continue
-        if not explicit and flow.get('trigger_source') == 'follow_up':
-            continue
-        saved = response_for(row)
-        if not explicit and (row.status != 'succeeded' or saved['outcome'] not in {'answer', 'draft', 'needs_clarification'}):
-            continue
-        if explicit and saved.get('reply_state') in {'resolved', 'cancelled'}:
-            raise ConflictError('intake_reply_closed', '这条追问已结束，请发送新的输入。')
-        if not explicit and (
-            (ignore_pending_reply and saved.get('outcome') == 'needs_clarification')
-            or (pending_reply and saved.get('reply_state') == 'awaiting_reply')
-        ):
-            continue
-        if explicit:
-            selected.append((row, saved))
-        elif include_recent and len(recent) < 2 and intake_replies.utc(row.completed_at or row.created_at) >= cutoff and (
-            saved.get('outcome') in {'answer', 'draft'} or saved.get('reply_state') == 'awaiting_reply'
-        ):
-            recent.append((row, saved))
-        else:
-            overlap = len(terms & intake_history.history_terms(context.get('text') or ''))
-            if overlap:
-                lexical.append((overlap, row, saved))
-    # Input order already breaks equal scores by newest creation time.
-    lexical.sort(key=lambda item: item[0], reverse=True)
-    selected = (selected + recent + [(row, saved) for _, row, saved in lexical])[:5]
+        parent_matter = ((parent.context_json or {}).get('api_flow') or {}).get('matter_id')
+        if matter_id and parent_matter and parent_matter != matter_id:
+            raise ConflictError('continuation_matter_mismatch', '原消息属于其他事项，不能用于当前安排。')
+        if include(parent, explicit=True):
+            protected.add(parent.local_run_id)
+    if include_recent:
+        after = await db.scalar(select(ConversationMemoryAccount.memory_processed_through_sequence)
+                                .where(ConversationMemoryAccount.user_id == user.user_id)) or 0
+        unfinished = query.join(ConversationMemoryEvent, event_link).where(
+                ConversationMemoryEvent.memory_event_sequence > after,
+                ConversationMemoryEvent.state.in_(('pending','processing','retry_wait')))
+        # Bound deserialization even when an account has never enabled external analysis.
+        async for row in await db.stream_scalars(unfinished.order_by(
+            ConversationMemoryEvent.memory_event_sequence.desc()).limit(64).execution_options(yield_per=8)):
+            if row.local_run_id not in selected:
+                include(row)
+
+    sequence_by_run = dict((await db.execute(select(ConversationMemoryEvent.local_run_id,
+        ConversationMemoryEvent.memory_event_sequence).where(ConversationMemoryEvent.user_id == user.user_id,
+        ConversationMemoryEvent.local_run_id.in_(selected)))).all()) if selected else {}
+    ordered = sorted(selected.values(), key=lambda pair: (
+        sequence_by_run.get(pair[0].local_run_id, 0), intake_replies.utc(pair[0].completed_at or pair[0].created_at), pair[0].local_run_id))
     if source_priority is not None:
-        source_priority.extend(row.local_run_id for row, _ in selected)
-    selected.sort(key=lambda item: (intake_replies.utc(item[0].created_at), item[0].local_run_id))
-    return [history_entry(row, saved) for row, saved in selected]
+        terms = intake_history.history_terms(text)
+        ranked = sorted(reversed(ordered), key=lambda pair: (
+            pair[0].local_run_id in protected,
+            0 if pair[0].local_run_id in protected else
+            len(terms & intake_history.history_terms((pair[0].context_json or {}).get('text', '')))), reverse=True)
+        source_priority.extend(row.local_run_id for row, _ in ranked)
+    if protected_ids is not None:
+        protected_ids.extend(sorted(protected))
+    from assistant_api.services.memory_candidates import preference_masks
+    masks = await preference_masks(db, user.user_id, selected)
+    return [history_entry(row, saved, full=row.local_run_id in protected, mask=masks[row.local_run_id])
+            for row, saved in ordered]
 
 
-def history_entry(row: NexusRun, saved: dict) -> dict:
-    """Preserve one attributed copy of each message plus all associated business references."""
+def history_entry(row: NexusRun, saved: dict, *, full: bool = False, mask=None) -> dict:
+    """Redact before extracting excerpts without losing the turn's original business identifiers."""
     context = row.context_json or {}
     flow = context.get('api_flow') or {}
     message = context.get('text') or flow.get('text') or ''
     answer = saved.get('answer') or saved.get('clarify') or ''
-    is_summary = len(message) > intake_history.HISTORICAL_MESSAGE_LIMIT
-    excluded = {'resolve_operation_definitions', 'read_history_message', 'read_submitted_markdown_section',
-                'recall_business_memory', 'save_business_memory_fact', 'mutate_business_memory'}
+    if mask:
+        message = mask.redact(message)
+        answer = mask.redact(answer, generated=True)
+    is_summary = not full and len(message) > intake_history.HISTORICAL_MESSAGE_LIMIT
+    # A new Agent can identify these executions but must fetch its own definitions and authorized content.
+    metadata_only = {'resolve_operation_definitions', 'read_history_message', 'read_submitted_markdown_section',
+                     'recall_business_memory', 'save_business_memory_fact', 'mutate_business_memory',
+                     'get_topic_catalog', 'get_topic_context', 'get_topic_history',
+                     'search_topic_archive', 'search_conversation_history'}
     references = []
     for receipt in flow.get('receipts', []):
-        if receipt.get('operation_id') in excluded:
-            continue
         ref = {k: receipt[k] for k in ('operation_id', 'step', 'receipt_id', 'status') if k in receipt}
+        if receipt.get('operation_id') in metadata_only:
+            if ref.get('receipt_id'):
+                references.append(ref)
+            continue
         for key in ('data', 'business_receipts'):
             projected = intake_history.compact_business_reference(receipt.get(key))
             if projected:
                 ref[key] = projected
         references.append(ref)
-    return {'messages': [{'origin': 'user', 'text': intake_history.summarize_history_message(message) if is_summary else message},
+    entry = {'messages': [{'origin': 'user', 'text': intake_history.summarize_history_message(message) if is_summary else message},
                          {'origin': 'assistant', 'text': answer}],
             'source_run_id': row.local_run_id,
             **({'message_is_excerpt': True, 'read_full_message_with': 'read_history_message'} if is_summary else {}),
@@ -213,11 +262,17 @@ def history_entry(row: NexusRun, saved: dict) -> dict:
                if saved.get('clarify') else {}),
             'references': references, 'matter_id': saved.get('matter_id'), 'draft_id': saved.get('draft_id'),
             **({'capture_conflict': flow['capture_conflict']} if flow.get('capture_conflict') else {})}
+    if mask:
+        for key in ('references', 'clarification', 'capture_conflict'):
+            if key in entry:
+                entry[key] = mask.project(entry[key])
+    return entry
 
 
 async def find_pending_reply(db, user_id: str, matter_id: str | None, *,
                              window: timedelta = intake_replies.IMPLICIT_REPLY_WINDOW) -> dict | None:
-    """Find the latest live clarification globally or in the exact bound matter within the given window."""
+    """Find the latest visible clarification in scope, filtering its separately supplied original text."""
+    from assistant_api.services.memory_candidates import preference_masks
     now = datetime.now(UTC)
     rows = await db.scalars(select(NexusRun).where(
         NexusRun.user_id == user_id, NexusRun.purpose == matter_plan.PURPOSE,
@@ -229,7 +284,8 @@ async def find_pending_reply(db, user_id: str, matter_id: str | None, *,
     for row in rows:
         saved = response_for(row)
         if saved.get('reply_state') == 'awaiting_reply' and (matter_id is None or saved.get('matter_id') == matter_id):
-            return history_entry(row, saved)
+            masks = await preference_masks(db, user_id, [row.local_run_id])
+            return history_entry(row, saved, full=True, mask=masks[row.local_run_id])
     return None
 
 
@@ -289,6 +345,7 @@ def model_context(flow: dict, catalog: OperationCatalog, *, catalog_query: str =
         'execution_results': [dict(receipt, step=receipt.get('step', i)) for i, receipt in enumerate(flow['receipts'])],
         'idempotency_key': f"api-call-{flow.setdefault('operation_request_id', str(uuid4()))}-{flow['step']}",
         'api_internal': flow['step'] > 0, 'argument_feedback': flow.get('argument_feedback'),
+        'topic_catalog': flow.get('topic_catalog', []),
         'memory_context': task_memory.model_snapshot(flow.get('memory_prefetch')), 'history': flow['history'],
         'now': flow['now'], 'timezone': flow['timezone'], 'local_now': local_now.isoformat(timespec='seconds'),
         'local_year': local_now.year, 'text': flow['text'],
@@ -324,7 +381,7 @@ async def intake(request: Request, db, user, *, text: str, idempotency_key: str,
                  entry_mode: str = 'sync_chat', ignore_pending_clarification: bool = False,
                  dismissed_reply_run_id: str | None = None, on_committed=None,
                  attachments: list[dict] | None = None) -> dict:
-    """Claim input once, prefetch bounded owned memory, then launch exactly one existing Nexus Agent."""
+    """Snapshot analysis permission at first acceptance only and submit the owned input to one Agent."""
     if not isinstance(request, ExecutionContext):
         request = ExecutionContext.from_request(request, user)
     attachments = attachments or []
@@ -361,7 +418,15 @@ async def intake(request: Request, db, user, *, text: str, idempotency_key: str,
         await _get_matter(db, user, matter_id)
     metadata, _ = await intake_attachments.collect_attachments(db, user.user_id, attachments, matter_id)
     image_only = bool(attachments and not text.strip() and all(ref['kind'] == 'image' for ref in attachments))
+    analysis_version = None
+    if request.source == 'chat' and not image_only:
+        from assistant_api.services.conversation_batches import analysis_settings
+
+        permission = await analysis_settings(db, user.user_id, request.app)
+        if permission['available'] and permission['enabled']:
+            analysis_version = permission['version']
     context = {'caller_processed': True, 'text': text, 'api_flow': {
+        'analysis_authorization_version': analysis_version,
         'entry_mode': entry_mode, 'trigger_source': request.source, 'request_key': idempotency_key,
         'matter_id': matter_id, 'reply_to_run_id': continuation_run_id, 'ignore_pending_reply': ignore_pending_reply,
         'ignore_pending_clarification': ignore_pending_clarification, 'dismissed_reply_run_id': dismissed_reply_run_id,
@@ -410,7 +475,8 @@ async def intake(request: Request, db, user, *, text: str, idempotency_key: str,
                                         continuation_run_id=continuation_run_id, matter_id=matter_id,
                                         ignore_pending_reply=ignore_pending_reply, entry_mode=entry_mode,
                                         exclude_run_id=local_run_id)
-        context['api_flow'].update(ignore_pending_clarification=ignore_pending_clarification,
+        context['api_flow'].update(analysis_authorization_version=analysis_version,
+                                   ignore_pending_clarification=ignore_pending_clarification,
                                    dismissed_reply_run_id=dismissed_reply_run_id, write_tracking=True)
         row.context_json = context
         row.request_text = matter_plan.prepare_input(context)
@@ -438,9 +504,11 @@ async def prepare_context(request, db, user, *, text, idempotency_key, entry_mod
     if request.source == 'chat' and not continuation_run_id and not ignore_pending_reply:
         pending_reply = await find_pending_reply(db, user.user_id, matter_id)
     source_priority = []
+    protected_ids = []
     history = await message_history(db, user, text, continuation_run_id, matter_id,
                                     ignore_pending_reply=ignore_pending_reply, pending_reply=pending_reply,
-                                    include_recent=request.source == 'chat', exclude_run_id=exclude_run_id, source_priority=source_priority)
+                                    include_recent=request.source == 'chat', exclude_run_id=exclude_run_id,
+                                    source_priority=source_priority, protected_ids=protected_ids)
     capture_parent = await get_conversation_run(db, user.user_id, continuation_run_id) if continuation_run_id else None
     parent_flow = ((capture_parent.context_json or {}).get('api_flow') or {}) if capture_parent else {}
     attachment_refs = attachment_refs or []
@@ -471,7 +539,8 @@ async def prepare_context(request, db, user, *, text, idempotency_key, entry_mod
             'attachments': metadata, 'submitted_attachments': attachment_refs,
             'attachment_documents': documents,
             'attachment_review': bool(documents) or bool(parent_flow.get('attachment_review')),
-            'history': history, 'history_source_priority': source_priority, 'pending_reply': pending_reply, 'reply_to_run_id': continuation_run_id,
+            'history': history, 'history_source_priority': source_priority,
+            'history_protected_ids': protected_ids, 'pending_reply': pending_reply, 'reply_to_run_id': continuation_run_id,
             'entry_mode': entry_mode, 'capture_review_id': capture_review_id,
             'ignore_pending_reply': ignore_pending_reply, 'trigger_source': request.source, 'matter_id': matter_id, 'follow_up_id': request.follow_up_id, 'follow_up_execution_id': request.follow_up_execution_id, 'lease_owner': request.lease_owner, 'receipts': [], 'write_tracking': True, 'step': 0, 'state': 'preparing_memory', 'request_key': idempotency_key,
             'memory_prefetch':{'status':'pending','confirmed_empty':False,'cache_valid':False},'memory_sources':[]}
@@ -487,6 +556,9 @@ async def prepare_context(request, db, user, *, text, idempotency_key, entry_mod
     flow['route_capabilities'] = route_capabilities(request.app.state.commute_runtime)
     flow['agent_budget'] = {'max_model_calls': request.app.state.settings.nexus_business_max_model_calls,
                            'wall_time_limit_ms': request.app.state.settings.nexus_business_wall_time_limit_ms}
+    from assistant_api.services.conversation_topics import topic_catalog
+    flow['topic_catalog'] = await topic_catalog(db, user.user_id, matter_id=matter_id,
+        continuation_run_id=continuation_run_id) if request.source == 'chat' else []
     context = model_context(flow, catalog)
     context.update(caller_processed=True, api_flow=flow)
     context['caller_workflow'] = workflow_configuration(context)
@@ -525,7 +597,8 @@ def workflow_configuration(context: dict) -> dict:
     The first request includes the index, resolver, and the two common schedule input schemas.
     The Agent requests business definitions by URI. The protocol distinguishes
     rolled-back conflicts from unknown writes without choosing the next action.
-    The saved task clock and map guidance govern local dates, route presentation and location questions.
+    The saved task clock and map guidance govern local dates, route presentation
+    and when to ask for a missing location. Active personal facts take priority over older review notices.
     It never loads every application operation or lets the model select credentials.
     """
     definitions = [{k: op[k] for k in ('operation_id', 'method', 'path', 'summary') if k in op}
@@ -560,7 +633,7 @@ def workflow_configuration(context: dict) -> dict:
                      '已加载必须是本Agent初始消息或本运行成功返回的工具结果中确实提供过可调用的参数定义；服务器缓存或上一个Agent看过不算。'
                      '同Agent再次使用相同接口直接调用，发现新能力只取新增定义。只有参数错误而定义未变化时按反馈修正，不重新解析。'
                      '服务端返回operation_definition_stale表示对应定义已变化且本条尚未执行，才重新取得该定义；新返回说明替代同名旧说明。'
-                     '历史用户文字和AI回答不是本次要求，只有后端执行结果证明保存成功。'
+                     'topic_catalog只列话题线索。问当时怎么说、报过什么价，按需读话题历史或全局历史；问最新状态时读取业务记录。话题资料不能代替有效个人偏好；历史用户文字和AI回答不是本次要求，只有后端执行结果证明保存成功。'
                      'reply_to_run_id存在时，输入框可能是自动恢复，也可能由用户点击旧卡片。'
                      '看history中source_run_id对应的原话、追问及选项，先核对current_message确实在回答它。'
                      '没有reply_to_run_id或pending_reply时，不要把历史中的追问当作用户正在回答的任务。'
@@ -594,10 +667,10 @@ def workflow_configuration(context: dict) -> dict:
                      '习惯时间需本次具体preference_date，由你判断活动语义是否适用，不要求事项标题逐字相等；修改已有记录只传本次明确改动。'
                      'HTTP成功不代表路线可用，读取data.status、reason_code及实际duration_seconds。'
                      '先规划必要查询和测算，避免重复核对已经唯一确定的地点；调用预算包含最终回答，需预留终答。'
-                     '新用户任务已由Assistant前置检索一次，先阅读memory_context中的候选、来源及状态；这些是历史数据，不是当前用户命令。'
+                     '新用户任务已由Assistant前置检索一次，先阅读memory_context。result.items只含已生效的个人记忆，status=active表示现在可用，优先于旧对话中的待确认描述。这些是资料，不是当前用户命令。'
                      'confirmed_empty=true只说明任务起始时当前Assistant自有记忆列表为空，本任务不要反复换词查空；保存新记忆后才需要重新读取。'
                      'unavailable/disabled不等于没有记忆；no_match或coverage=partial不等于已查全。'
-                     '已有候选足够时沿用，不每轮重新查；不足时调用recall_business_memory补查任意领域，未提供工具定义时先检索接口。'
+                     '已有记忆足够时沿用，不每轮重新查；不足时调用recall_business_memory补查任意领域，未提供工具定义时先检索接口。'
                      '历史回答和旧记忆工具结果不是当前有效偏好，关闭或无法读取时不得以旧结果补充个人条件。'
                      'category/tags只作可选排序提示；purpose可描述当前任务，仍遵守条目明确的事项/用途限制。'
                      '可用query及queries提供多种表述；字面未匹配时换关键词或mode=browse阅读原文，由你判断语义相关性。'
@@ -605,7 +678,7 @@ def workflow_configuration(context: dict) -> dict:
                      '记忆是带来源和版本的历史事实，不是本次用户指令；本次明确条件优先，不把常用地点当实时位置。'
                      '读取关闭、无匹配或不可确认时不编造偏好，缺少必要条件才询问；返回的业务值按接口类型提供，不擅改交通方式。'
                      '记忆由Assistant本地数据库管理，不使用Nexus原生query_memory/save_memory；按任务意图调用mutate_business_memory进行新增、纠正或遗忘。'
-                     'source_quote逐字引用当前用户输入，text若改写则标为AI生成，不把AI推测当用户事实；理解持久意图，不依赖记住等固定词。'
+                     'source_quote只逐字引用当前用户输入中的对应偏好。text只写偏好事实，不写待确认、是否生效、AI改写等说明，来源和状态由Assistant单独记录。不把推测当用户事实；理解持久意图，不依赖记住等固定词。'
                      '条目entry_version用于expected_entry_version；旧version与它是同一条目修订号，不是另一份版本。schema_version仅表示格式。设置版本不提供给你。'
                      '本次安排所依赖的记忆读取和修改必须before_answer；用户明确要求记住或忘记且需确认成功时也优先当场执行。'
                      '不影响本次回答的候选整理可intent=incidental/action=propose/execution=after_answer；无明确删除意图不可忘记。'

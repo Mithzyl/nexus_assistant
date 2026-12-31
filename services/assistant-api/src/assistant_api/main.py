@@ -121,6 +121,9 @@ def create_app(
             stream_timeout_seconds=resolved.nexus_stream_timeout_seconds,
             transport=nexus_transport,
         )
+        from assistant_api.services.conversation_analysis import configured_analyzer
+        analysis = configured_analyzer(resolved, transport=nexus_transport, session_factory=factory)
+        app.state.conversation_memory_executor = analysis
         app.state.commute_runtime = commute_runtime or build_runtime(resolved)
         app.state.bark_transport = bark_transport
         try:
@@ -128,6 +131,8 @@ def create_app(
         finally:
             await shutdown_background_tasks()
             await app.state.commute_runtime.aclose()
+            if analysis:
+                await analysis.client.aclose()
             await app.state.nexus_client.aclose()
             await engine.dispose()
 
@@ -186,6 +191,8 @@ def create_app(
     app.include_router(next_actions.router)
     from assistant_api.routers import places
     app.include_router(places.router)
+    from assistant_api.routers import conversation_topics
+    app.include_router(conversation_topics.router)
     app.include_router(matters.router)
     app.include_router(sync_ios.router)
 

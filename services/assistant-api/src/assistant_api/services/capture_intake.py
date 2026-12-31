@@ -25,7 +25,7 @@ async def begin_dispatch(db, row: NexusRun, claim_expires: datetime) -> bool:
 
 
 async def worker_tick(app) -> bool:
-    """Claim one capture atomically and leave the existing workflow observer running independently."""
+    """Claim an accepted capture once, retaining the original permission even if the worker starts much later."""
     now = datetime.now(UTC)
     async with app.state.session_factory() as db:
         eligible = and_(NexusRun.status == 'pending', NexusRun.capture_dispatch_started_at.is_(None),
@@ -62,6 +62,7 @@ async def worker_tick(app) -> bool:
                 matter_id=flow.get('matter_id'), continuation_run_id=flow.get('reply_to_run_id'),
                 attachment_refs=flow.get('submitted_attachments'))
             context['api_flow'].update(
+                analysis_authorization_version=flow.get('analysis_authorization_version'),
                 ignore_pending_clarification=flow.get('ignore_pending_clarification', False),
                 dismissed_reply_run_id=flow.get('dismissed_reply_run_id'))
             prepared = await db.execute(update(NexusRun).where(

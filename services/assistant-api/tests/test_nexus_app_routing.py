@@ -9,7 +9,10 @@ import pytest
 from sqlalchemy import select
 
 from assistant_api.models import NexusRun
+from assistant_api.models.conversation_memory import ConversationMemoryEvent
 from assistant_api.nexus_client.client import NexusPilotClient
+from assistant_api.services.conversation_analysis import ConversationAnalyzer
+from assistant_api.services.conversation_batches import AnalysisFailure
 from assistant_api.services import capture_intake
 from assistant_api.services.intake_failures import public_failure
 from conftest import auth, create_ask
@@ -59,6 +62,46 @@ async def test_business_workflow_follows_nexus_without_native_memory(harness, pl
     assert workflow["application_protocol_instructions"]
 
 
+async def test_platform_analysis_retains_single_low_call_and_output_limit():
+    """A default-only App grant must never receive a concrete provider or gain native tools."""
+    sent = []
+
+    def upstream(request):
+        """Capture both requests under a synthetic independent App credential."""
+        assert request.headers["X-Application-Id"] == "conversation_memory_analysis"
+        assert request.headers["X-External-User-Id"] == "user"
+        assert request.headers["Authorization"] == "Bearer npa_opaque-test-credential"
+        sent.append(json.loads(request.content))
+        if request.url.path.endswith("/runs"):
+            return httpx.Response(201, json={"run_id": "analysis-run", "status": "pending"})
+        return httpx.Response(201, json={
+            "run_id": "analysis-run", "workflow_execution_id": "analysis-workflow",
+            "status": "completed", "final_output": {
+                "final_text": '{"topic_updates":[],"candidates":[],"outcomes":{"one":"no_memory"}}'
+            },
+        })
+
+    client = NexusPilotClient(
+        base_url="http://nexus.test", application_id="conversation_memory_analysis",
+        application_token="npa_opaque-test-credential", transport=httpx.MockTransport(upstream),
+    )
+    try:
+        analyzer = ConversationAnalyzer(client, use_platform_default=True)
+        run = await analyzer.prepare("user", "batch-001", {"turns": []})
+        await analyzer.execute("user", run, "batch-001", {"turns": []})
+    finally:
+        await client.aclose()
+    assert sent[0]["capabilities"] == []
+    body = sent[1]
+    assert "model" not in body
+    assert body["role_bindings"] == {"controller": {"model": "default", "max_output_tokens": 2048}}
+    assert body["max_model_calls"] == 1 and not body["stream"]
+    assert not body["application_native_tools_enabled"]
+    assert body["application_response_mode"] == "caller_processed"
+    assert body["reasoning"] == {"enabled": True, "effort": "low"}
+    assert body["final_output_schema"]["additionalProperties"] is False
+
+
 @pytest.mark.parametrize("status, body, code, reason", [
     (503, {"error": {"type": "provider_not_configured", "message": "private model", "retryable": False}},
      "provider_not_configured", "configuration"),
@@ -85,7 +128,7 @@ async def test_rejected_workflow_has_no_phantom_execution(harness, status, body,
             return await h.fake.handler(request)
         return httpx.Response(status, json=body)
 
-    async with use_test_upstream(h, upstream):
+    async with use_test_upstream(h, upstream) as client:
         for _ in range(2):
             response = await create_ask(h, token=h.token_a, key="denied-run-001")
             assert "private model" not in response.text and "No pool member" not in response.text
@@ -97,6 +140,9 @@ async def test_rejected_workflow_has_no_phantom_execution(harness, status, body,
             error = public_failure(row)["error"]
             assert error["outcome_is_known"] and error["error_code"] == code
             assert error["is_retryable"] == (reason == "temporary")
+        with pytest.raises(AnalysisFailure) as failure:
+            await ConversationAnalyzer(client).execute("user", "other-run", "batch-test", {})
+        assert failure.value.code == reason
 
 
 @pytest.mark.parametrize("response_run", ["run_remote_1", "unrelated"])
@@ -235,6 +281,8 @@ async def test_rate_limit_on_run_is_preserved_for_status_lookup(harness):
             assert error["error_code"] == "rate_limited" and error["outcome_is_known"]
             assert error["is_retryable"] and "请稍后" in error["public_message"]
         assert calls == ["/api/v1/app/runs"]
+        async with h.app.state.session_factory() as db:
+            assert await db.scalar(select(ConversationMemoryEvent)) is None
 
 
 @pytest.mark.parametrize("fault", ["incomplete", "wrong_owner", "offline"])
@@ -268,6 +316,7 @@ async def test_interrupted_terminal_result_is_read_again_by_id(harness, fault):
         async with h.app.state.session_factory() as db:
             row = await db.scalar(select(NexusRun))
             assert row.status == "unknown" and not row.result_json
+            assert await db.scalar(select(ConversationMemoryEvent)) is None
         unavailable = await h.client.get(f"/api/v1/matters/intake/{row.local_run_id}", headers=auth(h.token_a))
         assert unavailable.status_code == 200 and unavailable.json()["outcome"] == "unknown"
         assert "其他内容" not in unavailable.text

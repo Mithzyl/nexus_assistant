@@ -188,8 +188,12 @@ def _reject(reason: str) -> None:
 def prepare_input(context: dict[str, Any]) -> str:
     """Build the versioned planning prompt while preserving explicit user and AI text origins."""
     if context.get("caller_processed"):
-        from assistant_api.services.intake_history import model_task_payload
-        return json.dumps(model_task_payload(context), ensure_ascii=False, separators=(",", ":"))
+        from assistant_api.services.intake_history import NEXUS_APP_REQUEST_CHARACTER_LIMIT, model_task_payload
+        request_text = json.dumps(model_task_payload(context), ensure_ascii=False, separators=(",", ":"))
+        if len(request_text) > NEXUS_APP_REQUEST_CHARACTER_LIMIT:
+            from assistant_api.core.errors import AssistantError
+            raise AssistantError('conversation_input_too_long', '这次资料太长，请减少附件或分开提问。', 422)
+        return request_text
     if "api_operations" in context:
         return API_PROMPT.format(card_guidance=CARD_GUIDANCE, payload=json.dumps(context, ensure_ascii=False, separators=(",", ":")))
     payload = {

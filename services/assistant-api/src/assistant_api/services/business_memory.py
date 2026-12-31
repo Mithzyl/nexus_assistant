@@ -242,7 +242,7 @@ async def validate_sources(client, user_id, sources):
 
 
 async def save_user_fact(db, client, user, request, payload):
-    """Preserve the original quote-save tool while using the restricted local command executor."""
+    """Recheck the current quote locally and reuse only an identical, active, equally classified fact."""
     from assistant_api.services.memory_repository import agent_command
     local_id=request.scope.get('assistant_execution_run_id')
     if not local_id:
@@ -254,4 +254,4 @@ async def save_user_fact(db, client, user, request, payload):
     if payload.category:
         fields['business_category']=payload.category
     return await agent_command(db,client,user,local_id,{'action':'save','source_quote':payload.source_quote,
-        'text':payload.source_quote,'app_data':AppMemoryData(fields=fields).model_dump(mode='json')},key=key)
+        'text':payload.source_quote,'app_data':AppMemoryData(fields=fields).model_dump(mode='json')},key=key,reuse_quote=True)

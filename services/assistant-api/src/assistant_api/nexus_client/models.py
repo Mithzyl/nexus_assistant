@@ -85,6 +85,7 @@ class WorkflowResultView(UpstreamModel):
     workflow_execution_id: str = Field(min_length=1)
     run_id: str = Field(min_length=1)
     status: RemoteWorkflowStatus
+    aggregate_usage: dict | None = None
     final_output: dict | None = None
     error: dict | None = None
 

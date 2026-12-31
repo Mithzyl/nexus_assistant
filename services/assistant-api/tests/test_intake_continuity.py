@@ -110,7 +110,7 @@ async def test_explicit_and_implicit_replies_close_the_saved_parent(harness):
     assert other not in {item["source_run_id"] for item in payload["history"]}
 
 
-async def test_history_scores_lexical_matches_without_duplicates_or_unfinished_turns(harness):
+async def test_old_unregistered_history_keeps_only_visible_neighbors(harness):
     """Reserve recent records and pick the best older lexical matches, independent of recency."""
     h = harness
     stronger = await saved_run(h, "older-stronger", "项目预算 发布会议", minutes=70)
@@ -125,7 +125,8 @@ async def test_history_scores_lexical_matches_without_duplicates_or_unfinished_t
     async with h.app.state.session_factory() as db:
         result = await operation_intake.message_history(
             db, SimpleNamespace(user_id=h.user_a), "项目预算 发布会议", None)
-    assert [item["source_run_id"] for item in result] == [stronger, middling, oldest, recent, no_match]
+    assert [item["source_run_id"] for item in result] == [recent, no_match]
+    assert not {stronger,middling,oldest} & {item['source_run_id'] for item in result}
 
 
 async def test_pending_scope_and_explicit_skip_are_owned_and_idempotent(harness):
@@ -283,15 +284,24 @@ async def test_model_history_excludes_filler_and_can_expand_owned_long_message(h
     trip = "春节海边之旅：2月3日 从南站出发。\n" + "上午自由安排。"*180 + "2月6日 从东部机场返程。"
     trip_id = await saved_run(h, "trip-long", trip, minutes=45)
     price_id = await saved_run(h, "price", "请问现在酒店大概多少钱？", minutes=40)
+    prior = await saved_run(h, "neutral-prior", "暂时这样", minutes=38)
+    latest = await saved_run(h, "latest-neutral", "做过笔记了", minutes=36)
     async with h.app.state.session_factory() as db:
         user = SimpleNamespace(user_id=h.user_a)
-        assert not await operation_intake.message_history(db, user, "请问现在上下文大概有多少字？", None)
+        filler_history = await operation_intake.message_history(db, user, "请问现在上下文大概有多少字？", None)
+        assert [entry["source_run_id"] for entry in filler_history] == [prior, latest]
+        from assistant_api.models.conversation_memory import ConversationMemoryAccount, ConversationMemoryEvent
+        db.add(ConversationMemoryAccount(user_id=h.user_a,next_sequence=5))
+        for sequence, identity in enumerate([trip_id,price_id,prior,latest], start=1):
+            db.add(ConversationMemoryEvent(user_id=h.user_a, local_run_id=identity, memory_event_sequence=sequence,
+                completed_at=datetime.now(UTC), outcome='answer',state='pending' if identity==trip_id else 'processed'))
+        await db.flush()
         history = await operation_intake.message_history(db, user, "春节海边之旅", None)
-    assert [entry["source_run_id"] for entry in history] == [trip_id]
+    assert [entry["source_run_id"] for entry in history] == [trip_id, prior, latest]
     entry = history[0]
     assert not {"message", "answer"} & entry.keys()
     excerpt = entry["messages"][0]["text"]
-    assert entry["message_is_excerpt"] and len(excerpt) < 300
+    assert entry["message_is_excerpt"] and len(excerpt) < 300 and excerpt.startswith(trip[:150])
     assert all(term in excerpt for term in ("春节海边", "2月3日", "南站", "2月6日", "东部机场"))
     assert entry["messages"][1] == {"origin": "assistant", "text": "已处理"}
     op = OperationCatalog(h.app).operations[entry["read_full_message_with"]]
@@ -309,6 +319,15 @@ async def test_model_history_excludes_filler_and_can_expand_owned_long_message(h
         assert receipt["http_status"] == expected_status
         if expected_status == 200:
             assert receipt["data"]["message"] == trip
+
+    foreign = await saved_run(h, "foreign-trip", "另一账号的安排", user_id=h.user_b)
+    summary_task = await saved_run(h, "read-trip-summary", json.dumps({
+        "p0": [{"source_run_id": trip_id}, {"source_run_id": foreign}]}))
+    for source_id, status in ((trip_id, 200), (price_id, 404), (foreign, 404)):
+        receipt = await execute_call(h.app, "", op, OperationCall(operation_id=op.operation_id,
+            path_parameters={"source_run_id": source_id}), "summary-read",
+            execution_user_id=h.user_a, execution_run_id=summary_task)
+        assert receipt["http_status"] == status
 
 
 async def test_model_budget_keeps_relative_change_parent_receipts_and_definitions(harness, monkeypatch):
@@ -336,13 +355,76 @@ async def test_model_budget_keeps_relative_change_parent_receipts_and_definition
     ctx["caller_workflow"] = operation_intake.workflow_configuration(ctx)
     monkeypatch.setattr(intake_history, "TASK_INPUT_CHARACTER_BUDGET", 1)
     sent = json.loads(matter_plan.prepare_input(ctx))
-    assert [e["source_run_id"] for e in sent["history"]] == [meeting]
-    assert sent["history"][0]["messages"] == [{"origin": "user", "text": "明天十点开会"},
+    assert [e["source_run_id"] for e in sent["history"]] == [old, meeting]
+    assert sent["history"][-1]["messages"] == [{"origin": "user", "text": "明天十点开会"},
                                                {"origin": "assistant", "text": "已处理"}]
-    assert sent["history"][0]["references"] == [receipt]
+    assert sent["history"][-1]["references"] == [receipt]
     assert sent["current_message"]["text"] == flow["text"] and "text" not in sent
     for key in ("operation_index", "api_operations", "components", "decision_schema"):
         assert sent[key] == ctx[key]
     assert list(sent)[0] == "operation_index" and list(sent)[-1] == "current_message"
     rules = ctx["caller_workflow"]["application_protocol_instructions"]
     assert "先按回执的实际编号读取原记录及当前版本" in rules
+
+
+def test_history_keeps_receipt_numbers_without_copying_old_tool_definitions_or_private_content():
+    """A recalled turn can identify every execution without repeating old definitions or memory text."""
+    for operation in ('resolve_operation_definitions', 'mutate_business_memory', 'read_submitted_markdown_section'):
+        receipt = {'operation_id': operation, 'step': 0, 'receipt_id': 'saved-call', 'status': 'succeeded'}
+        row = SimpleNamespace(local_run_id='prior', context_json={'text': '收到', 'api_flow': {
+            'receipts': [{**receipt, 'data': {'text': '不再提供的旧内容'}}]}})
+        assert operation_intake.history_entry(row, {'answer': '好的'})['references'] == [receipt]
+
+
+async def test_latest_and_explicit_full_turn_survive_budget(harness, monkeypatch):
+    """Keep both whole messages and entity references even outside the recency cutoff."""
+    from assistant_api.services import intake_history
+    h = harness
+    first = "原始日程" * 120
+    last = "新增待办" * 120
+    receipt = {"receipt_id": "r-1", "operation_id": "update_todo", "status": "succeeded",
+               "data": {"todo_id": "t-1", "matter_id": "m-1", "schedule_id": "s-1"}}
+    parent = await saved_run(h, "parent-long", first, minutes=90, receipts=[receipt])
+    previous = await saved_run(h, "newest-long", last, minutes=65, receipts=[receipt])
+    await saved_run(h, "other-owner", last, minutes=5, user_id=h.user_b)
+    async with h.app.state.session_factory() as db:
+        ranks = []
+        history = await operation_intake.message_history(db, SimpleNamespace(user_id=h.user_a),
+                                                        "再看看", parent, source_priority=ranks)
+    monkeypatch.setattr(intake_history, "TASK_INPUT_CHARACTER_BUDGET", 1)
+    sent = intake_history.model_task_payload({"history": history,"reply_to_run_id": parent,
+                                               "api_flow": {"history_source_priority": ranks}})
+    assert [(e["source_run_id"], e["messages"][0]["text"]) for e in sent["history"]] == [(parent, first), (previous, last)]
+    assert all(e["references"] == [receipt] and e["messages"][1]["text"] == "已处理" for e in sent["history"])
+
+
+async def test_previous_excerpt_snapshots_remain_readable_but_do_not_enter_new_turns(harness):
+    """An old saved snapshot survives; new Agents use the catalog and account-specific history."""
+    import json
+    h = harness
+    prior = await saved_run(h, "retained-snapshot", "旅游安排")
+    async with h.app.state.session_factory.begin() as db:
+        run = await db.get(NexusRun, prior)
+        run.context_json = {**run.context_json, 'p0':[{'source_run_id':'old', 'user_excerpt':'旧版摘录'}]}
+    h.fake.final_text = '{"decision":"answer","answer":"收到","cards":[]}'
+    for key, token in (("new-window",h.token_a),("other-account",h.token_b)):
+        response = await h.client.post('/api/v1/matters/intake',headers=auth(token),
+            json={"text":"早上好","idempotency_key":key})
+        assert response.status_code == 200
+        async with h.app.state.session_factory() as db:
+            run = await db.get(NexusRun, response.json()['local_run_id'])
+            sent = json.loads(run.request_text)
+            assert 'p0' not in sent and '旧版摘录' not in run.request_text
+            assert [e['source_run_id'] for e in sent['history']] == ([prior] if token==h.token_a else [])
+            assert (await db.get(NexusRun,prior)).context_json['p0'][0]['user_excerpt']=='旧版摘录'
+
+
+async def test_bound_matter_and_legacy_neighbors_exclude_other_scopes(harness):
+    """A bound task sees the two latest visible turns for that matter, even across older snapshots."""
+    h = harness
+    keys = [await saved_run(h,f"rank-{i}","园艺课",minutes=8+i,matter_id="garden") for i in range(9)]
+    await saved_run(h,"unrelated-flower","园艺课",matter_id="office",minutes=3)
+    async with h.app.state.session_factory() as db:
+        selected = await operation_intake.message_history(db,SimpleNamespace(user_id=h.user_a),
+                                                          "园艺课",None,matter_id="garden")
+        assert [turn['source_run_id'] for turn in selected] == [keys[1],keys[0]]

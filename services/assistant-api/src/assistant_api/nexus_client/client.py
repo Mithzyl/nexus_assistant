@@ -200,6 +200,11 @@ class NexusPilotClient:
             raise NexusProtocolError("Missing workflow identity")
         return workflow_id
 
+    async def submit_analysis_workflow(self, external_user_id: str, run_id: str, workflow: dict) -> dict:
+        """Submit one no-tools workflow and read its public synchronous result."""
+        return await self._post(f"{APPLICATION_PREFIX}/runs/{run_id}/agent-workflows", workflow,
+                                external_user_id=external_user_id)
+
     async def start_workflow_events(
         self, external_user_id: str, run_id: str, payload: WorkflowCreateRequest
     ) -> AsyncIterator[SseEvent]:

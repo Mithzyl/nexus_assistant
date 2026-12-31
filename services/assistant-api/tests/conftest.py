@@ -281,6 +281,8 @@ def build_settings() -> Settings:
         nexus_base_url="http://nexus.test",
         nexus_application_id="personal_assistant",
         nexus_use_platform_default=False,
+        conversation_analysis_enabled=False,
+        conversation_analysis_use_platform_default=False,
         nexus_application_token="test-application-token-32-characters",
         tool_callback_token="test-tool-callback-token-32-characters",
         allow_schema_create=True,

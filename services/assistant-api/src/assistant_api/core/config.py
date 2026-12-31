@@ -64,6 +64,22 @@ class Settings(BaseSettings):
     memory_prefetch_timeout_seconds: float = Field(default=3.0, ge=0.05, le=10)
     memory_prefetch_scan_limit: int = Field(default=50, ge=1, le=200)
     memory_prefetch_max_items: int = Field(default=3, ge=1, le=10)
+    # Independent opt-in: ordinary conversation and memory-management credentials cannot enable analysis.
+    conversation_analysis_enabled: bool = False
+    # Analysis may use a different grant and spending limit from interactive chat.
+    conversation_analysis_use_platform_default: bool = False
+    conversation_analysis_application_id: str | None = None
+    conversation_analysis_application_token: SecretStr | None = Field(default=None, min_length=24)
+    conversation_analysis_callback_token: SecretStr | None = Field(default=None, min_length=24)
+    conversation_analysis_quiet_seconds: int = Field(default=180, ge=1)
+    # The verified route window caps the per-batch estimate. Reserve the serialized input,
+    # protocol headroom and output allowance at the most expensive permitted uncached rates.
+    conversation_analysis_model_window_tokens: int | None = Field(default=None, ge=1)
+    conversation_analysis_input_micros_per_million: int | None = Field(default=None, ge=1)
+    conversation_analysis_output_micros_per_million: int | None = Field(default=None, ge=1)
+    conversation_analysis_daily_calls: int = Field(default=10, ge=0)
+    conversation_analysis_daily_tokens: int = Field(default=200000, ge=0)
+    conversation_analysis_daily_cost_micros: int = Field(default=1000000, ge=0)
     # A separate stable 32-byte base64 key; never derive it from a Nexus token.
     memory_encryption_key_path: Path | None = None
 

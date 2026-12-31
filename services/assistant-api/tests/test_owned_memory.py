@@ -395,7 +395,7 @@ async def test_task_prefetch_ranks_active_owned_preferences_and_sends_compact_so
     assert response.status_code == 200, response.text
     creation = next(call for call in h.fake.calls if call["path"] == "/api/v1/app/runs")
     memory = json.loads(json.loads(creation["body"])["user_request"])["memory_context"]
-    assert memory["result"]["items"] == [{"entry_id": identity, "version": 1, "text": preferred}]
+    assert memory["result"]["items"] == [{"entry_id": identity, "version": 1, "status": "active", "text": preferred}]
     assert not {"cache_valid", "started_at", "retrieved_at"} & memory.keys()
     assert memory["result"]["additional_matches"] is True
     from assistant_api.services.task_memory import prefetch
@@ -406,3 +406,34 @@ async def test_task_prefetch_ranks_active_owned_preferences_and_sends_compact_so
     empty_match = await prefetch(h.app.state.memory_store, h.user_a, {**flow, "text": "帮我一下"}, h.settings)
     assert empty_match["confirmed_empty"] is False and empty_match["result"]["items"] == []
     assert all("/me/user-memories" not in call["path"] for call in h.fake.calls)
+
+
+async def test_analysis_is_owner_only_versioned_and_separate_from_personal_memory(owned):
+    """Opt out before launch, independently of personal memory, without granting model or cross-account access."""
+    h = owned
+
+    async def settings(token):
+        """Read current preferences without creating a background job."""
+        response = await h.client.get('/api/v1/memory/settings', headers=auth(token))
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = await settings(h.token)
+    assert first['enabled'] and first['version'] == 0
+    assert first['conversation_analysis'] == {'enabled': True, 'version': 0, 'available': False}
+    assert (await command(h, action='settings', expected_version=0, enabled=False)).status_code == 200
+    toggle = dict(action='conversation_analysis', expected_version=0, enabled=False, key='stop-analysis')
+    for extra in ({'user_id': h.b}, {'include_history': True}, {'enabled': 'false'},
+                  {'expected_version': False}, {'local_run_id': str(uuid4())}):
+        assert (await command(h, **(toggle | extra))).status_code == 422
+    response = await command(h, **toggle)
+    assert response.status_code == 200 and response.json() == {'enabled': False, 'version': 1}
+    assert (await command(h, **toggle)).json() == response.json()
+    assert (await command(h, **(toggle | {'enabled': True}))).status_code == 409
+    assert (await command(h, action='conversation_analysis', expected_version=0, enabled=True)).status_code == 409
+    assert (await command(h, action='conversation_analysis', expected_version=1, enabled=True)).status_code == 200
+    current = await settings(h.token)
+    assert not current['enabled'] and current['version'] == 1
+    assert current['conversation_analysis'] == {'enabled': True, 'version': 2, 'available': False}
+    assert await settings(h.other) == first
+    assert not h.calls

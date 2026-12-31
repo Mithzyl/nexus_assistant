@@ -1,7 +1,7 @@
 """Assistant-owned encrypted memories, immutable revisions and durable commands."""
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, LargeBinary, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, LargeBinary, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from assistant_api.models.base import Base, TimestampMixin, new_id
@@ -66,3 +66,16 @@ class BusinessMemoryApplication(TimestampMixin, Base):
     target_id: Mapped[str] = mapped_column(String(36), index=True)
     target_revision: Mapped[int] = mapped_column(Integer)
     body: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class MemoryCandidateEvidence(Base):
+    """Index scoped equality and provenance without a searchable plaintext copy of personal preferences."""
+    __tablename__ = 'assistant_memory_candidate_evidence'
+    __table_args__ = (
+        Index('ix_memory_evidence_content', 'user_id', 'content_identifier'),
+        Index('ix_memory_evidence_source', 'user_id', 'source_run_id'),
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey('users.user_id'), primary_key=True)
+    entry_id: Mapped[str] = mapped_column(ForeignKey('assistant_memory_entries.entry_id'), primary_key=True)
+    source_run_id: Mapped[str] = mapped_column(String(36), primary_key=True, default='')
+    content_identifier: Mapped[bytes] = mapped_column(LargeBinary(32), primary_key=True)

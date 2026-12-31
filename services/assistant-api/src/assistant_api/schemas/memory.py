@@ -121,7 +121,7 @@ class AppMemoryData(MemoryInput):
 class MemoryCommand(MemoryInput):
     """Manage owned memory; confirmations come from the authenticated user's action."""
     local_run_id: str | None = Field(default=None, min_length=36, max_length=36)
-    action: Literal['save', 'propose', 'correct', 'forget', 'confirm', 'disclose', 'settings', 'undo']
+    action: Literal['save', 'propose', 'correct', 'forget', 'confirm', 'disclose', 'settings', 'conversation_analysis', 'undo']
     key: str = Field(min_length=1, max_length=128)
     text: str | None = Field(default=None, min_length=1, max_length=4000)
     entry_id: str | None = Field(default=None, min_length=36, max_length=36)
@@ -132,6 +132,17 @@ class MemoryCommand(MemoryInput):
     app_data: AppMemoryData | None = None
     typed_data: TypedMemory | None = None
     confirmed_type: bool = False
+
+    @model_validator(mode='before')
+    @classmethod
+    def analysis_fields(cls, command):
+        """Accept only an explicit on/off choice with its own revision; no account, history or run selector."""
+        if isinstance(command, dict) and command.get('action') == 'conversation_analysis':
+            if (command.keys() - {'action', 'key', 'enabled', 'expected_version'}
+                    or type(command.get('enabled')) is not bool
+                    or type(command.get('expected_version')) is not int):
+                raise ValueError('请刷新后再修改后台分析设置。')
+        return command
 
     @model_validator(mode='after')
     def action_fields(self):

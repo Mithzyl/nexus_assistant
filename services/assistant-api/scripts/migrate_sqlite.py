@@ -210,6 +210,7 @@ async def init(database_url: str) -> None:
             await _record(conn, "0036_display_cards", "metadata:display_cards")
             await _record(conn, "0037_image_attachments", "metadata:image_attachments")
             await _record(conn, "0038_markdown_attachments", "metadata:markdown_attachments")
+            await _record(conn, "0039_conversation_memory", "metadata:conversation history, topics, memory batches and candidate sources")
             await _record(conn, VERSION, "metadata")
             await _record(conn, "0029_business_memory_applications", "metadata:business_memory_applications")
             await _record(conn, "0026_agent_response_receipts", "metadata:agent_response_receipts")
@@ -238,6 +239,11 @@ async def upgrade(database_url: str) -> None:
             # existing tables or replace the checked ALTER migrations below.
             await conn.run_sync(Base.metadata.create_all)
             await _ensure_table(conn)
+            # Earlier isolated 0039 databases predate revocable grants. Preserve explicit choices.
+            if "analysis_version" not in await _columns(conn, "conversation_memory_accounts"):
+                await conn.exec_driver_sql(
+                    "ALTER TABLE conversation_memory_accounts ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0"
+                )
             for version, table, column, sqltype in COLUMN_MIGRATIONS:
                 columns = await _columns(conn, table)
                 if not columns:
@@ -259,6 +265,7 @@ async def upgrade(database_url: str) -> None:
             await _record(conn, "0036_display_cards", "metadata:display_cards")
             await _record(conn, "0037_image_attachments", "metadata:image_attachments")
             await _record(conn, "0038_markdown_attachments", "metadata:markdown_attachments")
+            await _record(conn, "0039_conversation_memory", "metadata:conversation history, topics, memory batches and candidate sources")
             await _record(conn, VERSION, "upgrade")
     finally:
         await engine.dispose()
@@ -280,11 +287,29 @@ async def status(database_url: str) -> None:
         await engine.dispose()
 
 
+async def index_existing_memory(database_url: str, key_file: str) -> None:
+    """Populate lookup identifiers in short, restartable transactions without changing old memory revisions."""
+    from pathlib import Path
+    from assistant_api.infrastructure.database import create_engine_and_factory
+    from assistant_api.services.memory_candidates import rebuild_legacy_evidence
+    from assistant_api.services.memory_repository import MemoryStore
+    engine, factory = create_engine_and_factory(database_url)
+    try:
+        count = await rebuild_legacy_evidence(MemoryStore(factory, Path(key_file)))
+        print(f"indexed {count} preexisting memory entries")
+    finally:
+        await engine.dispose()
+
+
 def main() -> None:
+    """Optionally index existing encrypted memory evidence locally after the additive upgrade."""
     parser = argparse.ArgumentParser(description="SQLite schema init/upgrade")
     parser.add_argument("command", choices=["init", "upgrade", "status"])
     parser.add_argument("--database", default=None)
+    parser.add_argument("--memory-index-key-file", help="Existing Assistant memory key for local indexing after upgrade")
     args = parser.parse_args()
+    if args.memory_index_key_file and args.command != "upgrade":
+        parser.error("--memory-index-key-file applies only to upgrade")
     url = args.database or get_settings().database_url
     if not url.startswith("sqlite"):
         raise SystemExit("This migrator only supports SQLite; refusing non-SQLite URL.")
@@ -292,6 +317,8 @@ def main() -> None:
         asyncio.run(init(url))
     elif args.command == "upgrade":
         asyncio.run(upgrade(url))
+        if args.memory_index_key_file:
+            asyncio.run(index_existing_memory(url, args.memory_index_key_file))
     else:
         asyncio.run(status(url))
 

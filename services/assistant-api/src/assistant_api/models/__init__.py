@@ -110,3 +110,5 @@ __all__ += ["ImageAttachment"]
 from assistant_api.models.markdown_attachment import MarkdownAttachment
 
 __all__ += ["MarkdownAttachment"]
+
+from assistant_api.models import conversation_memory, conversation_topics

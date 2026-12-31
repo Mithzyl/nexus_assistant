@@ -35,7 +35,7 @@ RECALL_FILLERS = re.compile("帮我|麻烦你|请问|可以|多少|什么|怎么
 
 
 def model_snapshot(snapshot):
-    """Expose recall state, usable original text and revisions; keep scan diagnostics and audit data locally."""
+    """Label the active-only results of business_memory.recall independently of historical chat wording."""
     if not snapshot:
         return None
     visible = {k: snapshot[k] for k in ('status', 'confirmed_empty', 'reason', 'error') if k in snapshot}
@@ -44,7 +44,7 @@ def model_snapshot(snapshot):
         return visible
     selected = []
     for fact in recalled['items']:
-        entry = {key: fact[key] for key in ('entry_id', 'version', 'text')}
+        entry = {'entry_id': fact['entry_id'], 'version': fact['version'], 'status': 'active', 'text': fact['text']}
         business = {k: v for k, v in (fact.get('business') or {}).items() if v is not None and v != []}
         if business:
             entry['business'] = business
@@ -118,9 +118,17 @@ async def initialize_task(db, request, user, row):
     flow.update(memory_prefetch=snapshot,memory_sources=[item['source'] for item in
         (snapshot.get('result') or {}).get('items',[])],state='planning')
     context = {**old,'api_flow':flow,'memory_context':model_snapshot(snapshot)}
+    try:
+        request_text = matter_plan.prepare_input(context)
+    except AssistantError as exc:
+        await db.execute(update(NexusRun).where(NexusRun.local_run_id == identity,
+            NexusRun.status == 'pending', NexusRun.nexus_run_id.is_(None)).values(
+                status='failed', intake_stage='failed', error_code=exc.code, completed_at=datetime.now(UTC)))
+        await db.commit()
+        raise
     claimed = await db.execute(update(NexusRun).where(NexusRun.local_run_id==identity,
         NexusRun.status=='pending',NexusRun.nexus_run_id.is_(None),NexusRun.context_json==old
-        ).values(context_json=context,request_text=matter_plan.prepare_input(context)).execution_options(synchronize_session=False))
+        ).values(context_json=context,request_text=request_text).execution_options(synchronize_session=False))
     await db.commit()
     await db.refresh(row)
     return claimed.rowcount == 1 and row.status == 'pending'

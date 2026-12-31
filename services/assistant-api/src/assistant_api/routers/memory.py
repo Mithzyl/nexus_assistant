@@ -22,11 +22,15 @@ async def list_memory(db: DatabaseSession, user: CurrentUser, client: MemoryStor
 
 
 @router.get('/settings')
-async def memory_settings(db: DatabaseSession, user: CurrentUser, client: MemoryStoreDependency,
+async def memory_settings(request: Request, db: DatabaseSession, user: CurrentUser, client: MemoryStoreDependency,
                           local_run_id: str | None = Query(default=None, min_length=36, max_length=36)):
-    """Return this authenticated application's account settings, independent of Runs."""
+    """Keep the existing personal settings and separately report the owner's new-chat preference and server switch."""
+    from assistant_api.services.conversation_batches import analysis_settings
+
     await memory_service.validate_optional_context(db, user.user_id, local_run_id)
-    return await client.application_memory_settings(user.user_id)
+    settings = await client.application_memory_settings(user.user_id)
+    analysis = await analysis_settings(db, user.user_id, request.app)
+    return {**settings, 'conversation_analysis': analysis}
 
 
 @router.get('/history/{entry_id}')
@@ -108,7 +112,7 @@ async def mutate_business_memory(payload: AgentMemoryCommand, request: Request, 
 
 
 @router.get('/operations/{operation_id}')
-async def memory_operation(operation_id: str, db: DatabaseSession, user: CurrentUser):
+async def memory_operation(operation_id: str, db: DatabaseSession, user: CurrentUser, client: MemoryStoreDependency):
     """Return the owned write receipt and whether its applied revision can still be undone."""
     from sqlalchemy import select
     from assistant_api.models import MemoryEntry, MemoryOperation
@@ -119,9 +123,14 @@ async def memory_operation(operation_id: str, db: DatabaseSession, user: Current
         raise NotFoundError('memory_operation_not_found','未找到记忆处理记录。')
     result = row.result_json
     can_undo = False
-    if row.status == 'succeeded' and result and result.get('entry_id') and result.get('applied_version', 0) > 1:
-        version = await db.scalar(select(MemoryEntry.entry_version).where(
-            MemoryEntry.entry_id == result['entry_id'], MemoryEntry.user_id == user.user_id))
-        can_undo = version == result['applied_version']
+    review = None
+    if row.status == 'succeeded' and result and result.get('entry_id'):
+        entry = await db.scalar(select(MemoryEntry).where(MemoryEntry.entry_id == result['entry_id'],
+                                                          MemoryEntry.user_id == user.user_id))
+        if entry and entry.entry_version == result.get('applied_version'):
+            can_undo = entry.entry_version > 1
+            if entry.status == 'candidate':
+                review = {'entry_id':entry.entry_id, 'version':entry.entry_version,
+                          'text':client.decrypt(user.user_id,entry.body)['text']}
     return {'operation_id':row.operation_id,'status':row.status,'result':result,
-            'error_code':row.error_code,'can_undo':can_undo}
+            'error_code':row.error_code,'can_undo':can_undo, 'candidate_review':review}

@@ -346,6 +346,7 @@ NexusPilot 应用 API 的服务，并断言 9 次上游调用里没有任何请�
 | GET | `/internal/nexus/tools` | 可注册的业务工具清单（需回调令牌） |
 | POST | `/internal/nexus/tools` | NexusPilot 只读工具回调（当前扁平 envelope） |
 | POST | `/internal/nexus/agent-responses` | 已绑定 App 的完整模型正文处理与执行回执 |
+| POST | `/internal/nexus/conversation-analysis` | 仅供独立整理应用返回结构化结果。总开关关闭时返回 404，不执行业务工具 |
 
 ## 事项补充与 AI 来源记录
 
@@ -469,7 +470,7 @@ Nexus 的 0053 至 0056 迁移由平台维护方执行。下面的配置只影�
 | `ASSISTANT_NEXUS_USE_PLATFORM_DEFAULT=true` | 工作流显式传 `model="default"`，不传具体供应商、角色绑定或推理强度。旧应用专属绑定不再生效。禁用原生工具的正文回调任务创建 Run 时同时发送 `capabilities=[]`，继续由 Assistant 校验和执行业务操作。 |
 
 1. 确认 Nexus API 与工作进程均已支持新版请求。新密钥需要属于当前应用，允许 `ecosystem` 接口、`execute` 和 `read` 权限。沿用 `ASSISTANT_NEXUS_APPLICATION_TOKEN`，保持应用标识及外部账号编号不变。另核对回调地址 `/internal/nexus/agent-responses` 和独立回调凭据。平台默认目标必须在应用的允许范围内。
-2. 保留 Assistant 自有记忆和业务权限。运维摘要使用[独立运维账号与执行凭据](#采集告警与-ai-摘要)，不能替换为业务应用密钥。
+2. 保留 Assistant 自有记忆和业务权限。后台分析总开关默认关闭。先升级到 `0039_conversation_memory`，用原加密密钥在本机建立旧记忆索引。两个账号选项默认开启并保留原有关闭选择。开启后只整理新对话，撤销后不再续跑未完成批次。自动选模需单独配置 `ASSISTANT_CONVERSATION_ANALYSIS_USE_PLATFORM_DEFAULT=true`。凭据、预算和恢复步骤见[后台整理启用条件](../../docs/backend-integration/05-Agent-工具-记忆运行流程.md#后台批次和-p1-偏好)。运维摘要使用[独立运维账号与执行凭据](#采集告警与-ai-摘要)，不能替换为业务应用密钥。
 3. 在隔离账号验证单次创建、正文回调、断线读回、权限拒绝与限流。确认旧运行仍可读取后再切换。若需恢复旧绑定，除关闭相应选项外，还要确认旧凭据仍获授权且平台保留原绑定。切换前已提交的工作流只查原结果。
 
 当 Nexus 明确拒绝请求时，Assistant 区分权限、模型配置、限流、额度和输入过长。已有运行编号但未收到首帧时，先按原账号读取 `GET /api/v1/app/runs/{run_id}/agent-workflow`。取得工作流编号后读取 `GET /api/v1/app/agent-workflows/{workflow_execution_id}/result` 并核对两个编号。若最终结果暂不可读，保留原编号供下次查询。仅在本地仍为 `pending` 且运行诊断明确显示尚未创建工作流时，才可按原幂等键发起首次执行。

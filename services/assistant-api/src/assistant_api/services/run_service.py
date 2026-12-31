@@ -188,6 +188,7 @@ async def create_ai_task(
 ) -> tuple[NexusRun, bool]:
     """Return the run for this key, creating the local row exactly once.
 
+    Completed local replies register their memory event along with the new row.
     Local writes (run row, chat association or business link) are committed here,
     before any network call. The caller launches or resumes the remote workflow
     afterwards, so a slow upstream never holds a write transaction open. Callers
@@ -241,6 +242,9 @@ async def create_ai_task(
     try:
         if before_commit:
             await before_commit()
+        if row.status == "succeeded":
+            from assistant_api.services.conversation_batches import register_completed_turn
+            await register_completed_turn(db, row)
         await db.commit()
     except IntegrityError:
         # A concurrent submit won the unique key (or the association). Reuse it
@@ -810,6 +814,7 @@ async def _persist_result(
 ) -> None:
     """Fetch and store the public final answer once the workflow is terminal.
 
+    A first valid conversational result registers its memory event in this transaction.
     The terminal status and answer are committed together, so a refresh cannot
     see a completed run with a missing answer while the result request is in
     flight. An unavailable answer after completion can be retrieved on the next read.
@@ -861,6 +866,10 @@ async def _persist_result(
                 "is_retryable": error.get("is_retryable") is True and error.get("outcome_is_known") is True,
             }
     previous = row.result_json or {}
+    previously_saved = False
+    if previous.get("final_text") and (row.context_json or {}).get('caller_processed'):
+        from assistant_api.services.operation_intake import response_for
+        previously_saved = response_for(row)['outcome'] in {'answer', 'draft', 'needs_clarification'}
     if final_text and previous.get("final_text") == final_text and previous.get("progress_card_status"):
         payload["progress_card_status"] = previous["progress_card_status"]
         if previous.get("progress_card_snapshot"):
@@ -882,6 +891,9 @@ async def _persist_result(
                 if saved in {"saved", "unchanged"}:
                     card = await current_progress(db, row.user_id, flow["matter_id"])
                     row.result_json = {**row.result_json, "progress_card_snapshot": published_card(card)}
+    if final_text and not previously_saved:
+        from assistant_api.services.conversation_batches import register_completed_turn
+        await register_completed_turn(db, row, visible_at=datetime.now(UTC))
     await db.commit()
 
 

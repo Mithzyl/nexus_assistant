@@ -27,6 +27,8 @@ async def tick(app, component, identity, *, now=None, active_state=None):
     if component=='scheduler':
         from assistant_api.services.commute_lifecycle import materialize_follow_up_rules
         await materialize_follow_up_rules(app,now=now)
+        from assistant_api.services.conversation_batches import schedule as schedule_conversation_batches
+        await schedule_conversation_batches(app,now=now)
         count=await follow_ups.scheduler_tick(app,now=now,scheduler_id=identity)
         # Weather/provider refreshes do not plan user actions or start another AI planner.
         async with app.state.session_factory() as db:
@@ -64,13 +66,21 @@ async def run(component, *, once=False):
                 if component == 'worker' and app.state.settings.web_push_enabled and not once else None)
             bark_worker = (asyncio.create_task(bark_notifications.run_worker(app, stop))
                 if component == 'worker' and settings.bark_web_origin and not once else None)
+            from assistant_api.services import conversation_batches
+            analyzer = getattr(app.state, 'conversation_memory_executor', None)
+            conversation_worker = (asyncio.create_task(conversation_batches.worker_loop(app, identity, stop))
+                if component == 'worker' and analyzer is not None and not once else None)
             if component == 'worker' and once:
+                if analyzer is not None:
+                    await conversation_batches.process_one(app, identity)
                 await browser_push.tick(app)
                 await bark_notifications.tick(app)
             try:
                 await process_loop(app,component,identity,stop,once,active_state)
             finally:
                 stop.set()
+                if conversation_worker:
+                    await conversation_worker
                 if notifications:
                     await notifications
                 if bark_worker:
@@ -97,12 +107,32 @@ async def process_loop(app,component,identity,stop,once,active_state):
             pass
 
 
+async def resume_conversation_analysis(user_id,batch_id):
+    """After credential repair, release one authorized parked batch for the ordinary worker."""
+    from assistant_api.infrastructure.database import create_engine_and_factory
+    from assistant_api.services.conversation_batches import resume_authorized_batch
+    engine,factory=create_engine_and_factory(get_settings().database_url)
+    try:
+        async with factory.begin() as db:
+            return await resume_authorized_batch(db,user_id,batch_id,datetime.now(UTC))
+    finally:
+        await engine.dispose()
+
+
 def main():
     """Start an independent scheduler or worker using the API's existing configuration."""
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component',choices=['scheduler','worker'])
+    parser.add_argument('component',choices=['scheduler','worker','resume-conversation-analysis'])
     parser.add_argument('--once',action='store_true')
+    parser.add_argument('--user-id')
+    parser.add_argument('--batch-id')
     args=parser.parse_args()
+    if args.component == 'resume-conversation-analysis':
+        if not args.user_id or not args.batch_id:
+            parser.error('resume-conversation-analysis requires --user-id and --batch-id')
+        if not asyncio.run(resume_conversation_analysis(args.user_id,args.batch_id)):
+            parser.exit(1,'No authorized paused batch matched.\n')
+        return
     asyncio.run(run(args.component,once=args.once))
 
 

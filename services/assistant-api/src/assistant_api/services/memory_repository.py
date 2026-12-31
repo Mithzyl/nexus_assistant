@@ -36,16 +36,28 @@ class MemoryStore:
         self.factory = factory
         self.key_path = key_path
 
-    def cipher(self):
+    def _key_material(self):
         """Load the stable key; missing or invalid keys fail explicitly without creating a replacement."""
         try:
             raw = self.key_path.read_bytes().strip() if self.key_path else b''
             key = base64.b64decode(raw, altchars=b'-_', validate=True)
             if len(key) != 32:
                 raise ValueError('invalid length')
-            return AESGCM(key)
+            return key
         except (OSError, ValueError) as exc:
             raise AssistantError('memory_key_unavailable', 'Assistant 记忆加密密钥未配置或不可用。', 503) from exc
+
+    def cipher(self):
+        """Construct the body cipher from the independently configured account-memory key."""
+        return AESGCM(self._key_material())
+
+    def content_identifier(self, user_id, text):
+        """Produce account-private equality identifiers with a domain-separated lookup key."""
+        import hmac
+        import unicodedata
+        normalized = ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
+        lookup_key = hmac.digest(self._key_material(), b'assistant-memory-content-index-v1', 'sha256')
+        return hmac.digest(lookup_key, user_id.encode() + b'\0' + normalized.encode(), 'sha256')
 
     def encrypt(self, user_id, value):
         """Encrypt complete JSON with account-bound authenticated data and a fresh random nonce."""
@@ -61,8 +73,11 @@ class MemoryStore:
             raise AssistantError('memory_content_unavailable', 'Assistant 记忆正文无法解密，原数据保持不变。', 503) from exc
 
     def project(self, user_id, row):
-        """Provide Nexus-compatible names plus the explicit entry revision and original authorship."""
+        """Show fact text separately from status, including old model annotations without rewriting rows."""
+        from assistant_api.services.memory_candidates import memory_fact_text
+
         body = self.decrypt(user_id, row.body)
+        body['text'] = memory_fact_text(body.get('text'), body.get('source'))
         return {'entry_id':row.entry_id, 'entry_version':row.entry_version, 'version':row.entry_version,
             'status':row.status, 'sensitive':row.sensitive, 'memory_type':row.memory_type,
             **body, 'schema_version':1, 'created_at':row.created_at.replace(tzinfo=UTC).isoformat(),
@@ -95,20 +110,26 @@ class MemoryStore:
                 'scope_revision':scope.scope_revision if scope else 0, 'mode':'entry', 'storage':'assistant'}
 
     async def lock_scope(self, db, user_id):
-        """Serialize per-account writes in SQLite, including competing workers and first-time writers."""
+        """Serialize SQLite writes without touching the preference timestamp for a lock or index rebuild."""
         await db.execute(insert(MemoryScope).values(user_id=user_id, enabled=True, scope_revision=0)
             .on_conflict_do_nothing(index_elements=['user_id']))
         await db.execute(update(MemoryScope).where(MemoryScope.user_id==user_id)
-            .values(scope_revision=MemoryScope.scope_revision))
+            .values(scope_revision=MemoryScope.scope_revision, updated_at=MemoryScope.updated_at))
         return await db.get(MemoryScope, user_id, populate_existing=True)
 
-    async def apply(self, db, user_id, command):
-        """Apply one validated command inside the caller's locked transaction; revisions only increase."""
+    async def apply(self, db, user_id, command, *, reject_duplicates=True):
+        """Apply owned writes under the account lock. Personal preferences and background analysis version separately."""
+        from assistant_api.services.memory_candidates import memory_fact_text
+
         scope = await db.get(MemoryScope, user_id, populate_existing=True)
         if (command.get('_source') or {}).get('proposed_by')=='ai' and not scope.enabled:
             raise ConflictError('business_memory_disabled','自动记忆已关闭，未执行模型提出的修改。')
         action = command['action']
         expected = command.get('expected_entry_version', command.get('expected_version'))
+        if action == 'conversation_analysis':
+            from assistant_api.services.conversation_batches import change_analysis_authorization
+
+            return await change_analysis_authorization(db, user_id, command['enabled'], command['expected_version'])
         if action == 'settings':
             if scope.scope_revision != command['expected_version']:
                 raise ConflictError('memory_version_conflict', '记忆设置已变化，请重新读取。')
@@ -118,6 +139,22 @@ class MemoryStore:
         if action == 'disclose':
             raise ConflictError('memory_disclosure_not_required', 'Assistant 自有记忆无需授权 Nexus 存储；不会修改平台记忆。')
         body = {}
+        if action in {'save', 'propose', 'correct'}:
+            command = {**command, 'text': memory_fact_text(command['text'], command.get('_source'))}
+        if action == 'propose' and (command.get('_source') or {}).get('proposed_by') == 'ai':
+            from assistant_api.services.memory_candidates import existing_proposal, has_unindexed_memory, index_memory_evidence
+            provenance = command['_source']
+            matched = await existing_proposal(db, self, user_id, provenance.get('local_run_id'),
+                                              command['text'], provenance.get('source_quote', ''), respect_queue=False)
+            if await has_unindexed_memory(db, user_id, forgotten_only=True) or (
+                    matched and matched.entry.status == 'forgotten'):
+                raise ConflictError('memory_candidate_suppressed', '你已经拒绝或忘掉这段记忆。')
+            if matched:
+                current = matched.entry
+                await index_memory_evidence(db, self, current, {'text': command['text'], 'source': provenance})
+                # Reuse the receipt target, never grant undo of a pre-existing active revision.
+                return {'entry_id': current.entry_id, 'entry_version': current.entry_version,
+                        'version': current.entry_version, 'status': current.status, 'applied': False}
         if action in {'save','propose'}:
             entry = MemoryEntry(entry_id=new_id(), user_id=user_id, entry_version=1,
                 status='candidate' if action=='propose' else 'active', sensitive=command.get('sensitive',False))
@@ -129,6 +166,12 @@ class MemoryStore:
                 raise NotFoundError('memory_not_found', '未找到当前账号的记忆。')
             if entry.entry_version != expected:
                 raise ConflictError('memory_version_conflict', '记忆已变化，请重新读取，不覆盖新内容。')
+            from assistant_api.models.memory import MemoryCandidateEvidence
+            from assistant_api.services.memory_candidates import index_legacy_entry
+            indexed = await db.scalar(select(MemoryCandidateEvidence.entry_id).where(
+                MemoryCandidateEvidence.entry_id == entry.entry_id).limit(1))
+            if indexed is None:
+                await index_legacy_entry(db, self, entry)
             body = self.decrypt(user_id, entry.body)
             if action == 'undo':
                 prior = await db.scalar(select(MemoryVersion).where(MemoryVersion.entry_id==entry.entry_id,
@@ -140,6 +183,7 @@ class MemoryStore:
             elif action == 'forget':
                 entry.status = 'forgotten'
             elif action == 'confirm':
+                body['text'] = memory_fact_text(body.get('text'), body.get('source'))
                 entry.status = 'active'
             elif action != 'correct':
                 raise ConflictError('memory_action_invalid', '不支持该记忆操作。')
@@ -164,36 +208,76 @@ class MemoryStore:
         await db.flush()
         db.add(MemoryVersion(entry_id=entry.entry_id, entry_version=entry.entry_version, status=entry.status,
             sensitive=entry.sensitive, memory_type=entry.memory_type, body=entry.body))
+        from assistant_api.services.memory_candidates import index_memory_evidence
+        await index_memory_evidence(db, self, entry, body)
         scope.scope_revision += 1
+        if action == 'forget' and reject_duplicates:
+            from assistant_api.services.memory_candidates import duplicate_candidates
+            for duplicate in await duplicate_candidates(db, self, entry):
+                await self.apply(db, user_id, {'action': 'forget', 'entry_id': duplicate.entry_id,
+                                               'expected_version': duplicate.entry_version}, reject_duplicates=False)
         return {'entry_id':entry.entry_id, 'entry_version':entry.entry_version, 'version':entry.entry_version,
             'status':entry.status, 'applied_version':entry.entry_version}
 
-    async def mutate_application_memory(self, user_id, command):
-        """Commit the change and its receipt together, returning the operation ID for chat writes."""
-        local_run_id = (command.get('_source') or {}).get('local_run_id')
+    async def _reuse_exact_quote(self, db, user_id, command):
+        """Check current content and labels under the account lock. Historical matches cannot revive old facts."""
+        from assistant_api.models.memory import MemoryCandidateEvidence
+        from assistant_api.services.memory_candidates import index_memory_evidence
+
+        scope = await db.get(MemoryScope, user_id, populate_existing=True)
+        if not scope.enabled:
+            raise ConflictError('business_memory_disabled', '自动记忆已关闭，未执行模型提出的修改。')
+        matches = select(MemoryEntry).join(MemoryCandidateEvidence).where(
+            MemoryEntry.user_id == user_id, MemoryEntry.status == 'active',
+            MemoryCandidateEvidence.user_id == user_id,
+            MemoryCandidateEvidence.content_identifier == self.content_identifier(user_id, command['text']),
+        ).distinct().order_by(MemoryEntry.created_at, MemoryEntry.entry_id)
+        for entry in await db.scalars(matches):
+            body = self.decrypt(user_id, entry.body)
+            if (entry.sensitive or body.get('typed_data') or body.get('text') != command['text']
+                    or body.get('app_data') != command.get('app_data')):
+                continue
+            await index_memory_evidence(db, self, entry, {'text':command['text'], 'source':command['_source']})
+            return {'entry_id':entry.entry_id, 'entry_version':entry.entry_version, 'version':entry.entry_version,
+                    'status':entry.status, 'applied_version':entry.entry_version, 'reused':True}
+        return None
+
+    async def mutate_application_memory(self, user_id, command, *, reuse_quote=False):
+        """Commit the change and receipt together. Only the exact-quote tool requests reuse of active facts."""
         async with self.factory() as db, db.begin():
-            await self.lock_scope(db,user_id)
-            existing = await db.scalar(select(MemoryOperation).where(MemoryOperation.user_id==user_id,
-                MemoryOperation.key==command['key']))
-            if existing:
-                if self.decrypt(user_id,existing.request_body) != command:
-                    raise ConflictError('memory_request_conflict','该请求标识已用于不同的记忆操作。')
-                result = copy.deepcopy(existing.result_json)
-                if result and result.get('entry_id') and existing.status=='succeeded':
-                    entry = await db.get(MemoryEntry,result['entry_id'])
-                    result.update(version=entry.entry_version,entry_version=entry.entry_version,status=entry.status)
-                    if local_run_id:
-                        result['operation_id'] = existing.operation_id
-                return result
-            result = await self.apply(db,user_id,command)
-            operation = MemoryOperation(user_id=user_id,key=command['key'],status='succeeded',
-                local_run_id=local_run_id, request_body=self.encrypt(user_id,command),
-                result_json=result,completed_at=datetime.now(UTC))
-            db.add(operation)
-            if local_run_id:
-                await db.flush()
-                return {**result, 'operation_id': operation.operation_id}
+            await self.lock_scope(db, user_id)
+            return await self.mutate_in_transaction(db, user_id, command, reuse_quote=reuse_quote)
+
+    async def mutate_in_transaction(self, db, user_id, command, *, reuse_quote=False):
+        """Replay an exact request before duplicate lookup and save the actual decision in the same transaction."""
+        local_run_id = (command.get('_source') or {}).get('local_run_id')
+        existing = await db.scalar(select(MemoryOperation).where(MemoryOperation.user_id==user_id,
+            MemoryOperation.key==command['key']))
+        if existing:
+            if self.decrypt(user_id,existing.request_body) != command:
+                raise ConflictError('memory_request_conflict','该请求标识已用于不同的记忆操作。')
+            result = copy.deepcopy(existing.result_json)
+            if result and result.get('entry_id') and existing.status=='succeeded':
+                entry = await db.get(MemoryEntry,result['entry_id'])
+                result.update(version=entry.entry_version,entry_version=entry.entry_version,status=entry.status)
+                if local_run_id:
+                    result['operation_id'] = existing.operation_id
             return result
+        result = await self._reuse_exact_quote(db,user_id,command) if reuse_quote else None
+        if result is None:
+            result = await self.apply(db,user_id,command)
+        if reuse_quote:
+            from assistant_api.services.memory_candidates import has_unindexed_memory
+            result.setdefault('reused', False)
+            result['duplicate_check_complete'] = not await has_unindexed_memory(db, user_id)
+        operation = MemoryOperation(user_id=user_id,key=command['key'],status='succeeded',
+            local_run_id=local_run_id, request_body=self.encrypt(user_id,command),
+            result_json=result,completed_at=datetime.now(UTC))
+        db.add(operation)
+        if local_run_id:
+            await db.flush()
+            return {**result, 'operation_id': operation.operation_id}
+        return result
 
     async def import_account(self, user_id, entries, settings):
         """Import complete owned histories atomically, preserving IDs/revisions; conflicting existing data aborts all writes.
@@ -231,11 +315,14 @@ class MemoryStore:
                                 ((item.get('app_data') or {}).get('fields') or {}).get('source')}}
                     converted.append((item,self.encrypt(user_id,body)))
                 last,ciphertext=converted[-1]
-                db.add(MemoryEntry(entry_id=current['entry_id'],user_id=user_id,entry_version=last['version'],
+                entry=MemoryEntry(entry_id=current['entry_id'],user_id=user_id,entry_version=last['version'],
                     status=last['status'],sensitive=last.get('sensitive',False),
-                    memory_type=last.get('memory_type','free_text'),schema_version=1,body=ciphertext))
+                    memory_type=last.get('memory_type','free_text'),schema_version=1,body=ciphertext)
+                db.add(entry)
                 await db.flush()
                 for item,ciphertext in converted:
+                    from assistant_api.services.memory_candidates import index_memory_evidence
+                    await index_memory_evidence(db, self, entry, self.decrypt(user_id, ciphertext))
                     db.add(MemoryVersion(entry_id=current['entry_id'],entry_version=item['version'],status=item['status'],
                         sensitive=item.get('sensitive',False),memory_type=item.get('memory_type','free_text'),body=ciphertext))
             if type(settings.get('enabled')) is not bool or type(settings.get('version')) is not int:
@@ -245,8 +332,9 @@ class MemoryStore:
             return {'entries':len(entries),'versions':sum(len(item['versions']) for item in entries)}
 
 
-async def agent_command(db, store, user, local_run_id, value, *, key):
-    """Validate the current trusted user quote and record model interpretation before local execution or queueing."""
+async def agent_command(db, store, user, local_run_id, value, *, key, reuse_quote=False):
+    """Check the quoted clause for refusals before either immediate storage or deferred execution."""
+    from assistant_api.services.memory_candidates import declined_memory_quote
     from assistant_api.schemas.memory import AgentMemoryCommand
     payload = AgentMemoryCommand.model_validate(value)
     root = await db.scalar(select(NexusRun).where(NexusRun.local_run_id==local_run_id,NexusRun.user_id==user.user_id))
@@ -254,6 +342,8 @@ async def agent_command(db, store, user, local_run_id, value, *, key):
     if (not root or root.status not in {'pending','running'} or flow.get('trigger_source','chat')!='chat'
             or payload.source_quote not in flow.get('text','')):
         raise ForbiddenError('memory_source_mismatch','记忆操作必须引用本次真实用户原文，不能使用历史指令或 AI 回答。')
+    if payload.action != 'forget' and declined_memory_quote(flow['text'], payload.source_quote):
+        raise ConflictError('memory_source_declined', '你已明确说过不用记住这部分内容。')
     if (await store.application_memory_settings(user.user_id))['enabled'] is not True:
         raise ConflictError('business_memory_disabled','自动记忆已关闭；本人仍可从记忆管理页面操作。')
     if payload.intent=='incidental' and payload.action!='propose':
@@ -277,7 +367,7 @@ async def agent_command(db, store, user, local_run_id, value, *, key):
             and source.get('status')=='applied' for source in applied_sources):
         raise ConflictError('memory_deferred_dependency','本次任务已使用该记忆，修改需当场执行并重新核对后续引用。')
     if payload.execution=='before_answer':
-        return await store.mutate_application_memory(user.user_id,command)
+        return await store.mutate_application_memory(user.user_id,command,reuse_quote=reuse_quote)
     # Queueing never changes the active entry. A future conflict is a failed job,
     # not permission to overwrite a newer revision or automatically retry a write.
     async with store.factory() as queue_db, queue_db.begin():

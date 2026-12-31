@@ -2,10 +2,10 @@
 import json
 import re
 
-# Character budgets apply only to prior turns. Preserve task instructions, definitions,
-# the explicit reply parent, and the best continuity candidate even at the soft limit.
+# Only optional history can be evicted. The App protocol also enforces a separate character ceiling.
 TASK_INPUT_CHARACTER_BUDGET = 44000
 HISTORICAL_MESSAGE_LIMIT = 300
+NEXUS_APP_REQUEST_CHARACTER_LIMIT = 100000
 _STOP_PHRASES = re.compile(r'多少|什么|怎么|如何|一下|这个|那个|可以|帮我|现在|目前|大概|大约|是否|请问')
 _ANCHOR = re.compile(
     r'\d{1,4}(?:[:：./月年-]\d{1,2})+(?:日|号)?|[今明后]天|周[一二三四五六日天]|'
@@ -21,18 +21,21 @@ def history_terms(text):
 
 def summarize_history_message(text):
     """Extract a short topic and distinct dated/place excerpts, never generating new facts."""
-    parts = [p.strip() for p in re.split(r'[\n。；;]+', text) if p.strip()]
-    excerpts = dict.fromkeys([parts[0][:76]] if parts else [])
-    for part in parts:
-        for match in _ANCHOR.finditer(part):
-            excerpt = part[max(0, match.start()-12):match.end()+18].strip()
-            if not any(excerpt in prior for prior in excerpts):
-                excerpts[excerpt] = None
-    # Sample the span of the original so the return date/location also have room.
-    fragments = list(excerpts)
-    if len(fragments) > 5:
-        fragments = [fragments[round(i * (len(fragments)-1) / 4)] for i in range(5)]
-    return ' … '.join(fragments)
+    topic = text[:150]
+    # Keep space for the last timing/place references on a multi-day itinerary.
+    anchors = list(_ANCHOR.finditer(text, 150))
+    excerpts = [topic]
+    if anchors:
+        for match in (anchors[0], anchors[len(anchors) // 2], anchors[-1]):
+            excerpt = text[max(150, match.start() - 12):match.end() + 12].strip()
+            if excerpt and all(excerpt not in existing for existing in excerpts):
+                excerpts.append(excerpt)
+    return ' … '.join(excerpts)
+
+
+def encoded_length(value):
+    """Count characters in the compact JSON actually used for the model input."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
 
 
 def compact_business_reference(value):
@@ -58,8 +61,8 @@ def model_task_payload(context):
     """Order stable fields first; fit ranked history around protected inputs and instructions."""
     first = ('operation_index', 'api_operations', 'components', 'decision_schema', 'card_schema', 'card_schema_uri',
              'catalog_feedback')
-    last = ('memory_context', 'history', 'now', 'timezone', 'local_now', 'local_year', 'current_message')
-    skip = {'api_flow', 'caller_workflow'}
+    last = ('topic_catalog', 'memory_context', 'history', 'now', 'timezone', 'local_now', 'local_year', 'current_message')
+    skip = {'api_flow', 'caller_workflow', 'p0'}
     if 'text' in context and context['text'] == (context.get('current_message') or {}).get('text'):
         skip.add('text')
     payload = {key: context[key] for key in first if key in context}
@@ -68,20 +71,18 @@ def model_task_payload(context):
     history = payload.get('history') or []
     if not history:
         return payload
-    size = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
-    size += len((context.get('caller_workflow') or {}).get('application_protocol_instructions', ''))
-    if size <= TASK_INPUT_CHARACTER_BUDGET:
-        return payload
-    ranked = (context.get('api_flow') or {}).get('history_source_priority') or [
-        e['source_run_id'] for e in reversed(history) if e.get('source_run_id')]
-    keep = {payload.get('reply_to_run_id'), ranked[0] if ranked else None}
-    by_id = {e['source_run_id']: e for e in history if e.get('source_run_id')}
+    flow = context.get('api_flow') or {}
+    instructions = (context.get('caller_workflow') or {}).get('application_protocol_instructions', '')
+    ranked = flow.get('history_source_priority') or [
+        entry['source_run_id'] for entry in reversed(history) if entry.get('source_run_id')]
+    recent = [entry['source_run_id'] for entry in history if entry.get('source_run_id')][-2:]
+    protected = set(flow.get('history_protected_ids', recent))
+    protected.add(payload.get('reply_to_run_id'))
     dropped = set()
     for run_id in reversed(ranked):
-        if size <= TASK_INPUT_CHARACTER_BUDGET:
+        if encoded_length(payload) + len(instructions) <= TASK_INPUT_CHARACTER_BUDGET:
             break
-        if run_id in by_id and run_id not in keep:
-            size -= len(json.dumps(by_id[run_id], ensure_ascii=False, separators=(',', ':'))) + 1
+        if run_id not in protected:
             dropped.add(run_id)
-    payload['history'] = [entry for entry in history if entry.get('source_run_id') not in dropped]
+            payload['history'] = [entry for entry in history if entry.get('source_run_id') not in dropped]
     return payload

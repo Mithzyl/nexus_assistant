@@ -96,7 +96,8 @@ async def test_stream_reports_invalid_final_answer_without_losing_saved_write(ha
 
 
 async def test_window_rejection_survives_refresh_and_keeps_prior_write(harness, monkeypatch):
-    """Expose a known window failure in the stream and history while preserving a confirmed write."""
+    """Expose a known window failure in the stream and history without registering a memory turn."""
+    from assistant_api.models.conversation_memory import ConversationMemoryEvent
     from assistant_api.nexus_client.models import WorkflowResultView
 
     h = harness
@@ -131,6 +132,8 @@ async def test_window_rejection_survives_refresh_and_keeps_prior_write(harness, 
         assert projected['error']['outcome_is_known'] and not projected['error']['is_retryable']
         assert projected['pending_context']['write_state'] == 'applied'
         assert projected['pending_context']['applied_receipts'][0]['operation_id'] == 'create_schedule'
+    async with h.app.state.session_factory() as db:
+        assert await db.scalar(select(func.count()).select_from(ConversationMemoryEvent)) == 0
 
 
 async def count_schedules(h):

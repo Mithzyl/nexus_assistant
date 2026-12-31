@@ -7,7 +7,14 @@ import json
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-import httpx
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from cryptography.fernet import Fernet
+from assistant_api.core.errors import AssistantError
+from assistant_api.services.api_operations import OperationCatalog
 import pytest
 from sqlalchemy import select
 
@@ -17,49 +24,59 @@ from conftest import auth, tool_auth
 
 
 @asynccontextmanager
-async def memory_upstream(h, items=(), *, failure=None, entered=None, release=None):
-    """Fix only remote memory data and observe ordering relative to the existing fake Agent API."""
+async def memory_upstream(h, items=(), *, failure=None, entered=None, release=None, page_size=50):
+    """Observe local memory reads separately from the model transport. Fixed pages support stale-version tests."""
     events, values = [], list(items)
-    client = h.app.state.nexus_client
-    original = client._client
+    store, client = h.app.state.memory_store, h.app.state.nexus_client
+    original_settings = store.application_memory_settings
+    original_list = store.list_application_memory
+    original_send = client._client.send
     h.fake.final_text = json.dumps({'decision':'answer','answer':'已按本次输入处理。'},ensure_ascii=False)
 
-    async def handler(request):
-        """Serve owner-scoped settings/pages and retain actual outgoing task payloads."""
-        events.append({'method':request.method,'path':request.url.path,
-                       'user':request.headers.get('x-external-user-id'),
-                       'body':json.loads(request.content) if request.content else None})
-        if request.url.path.endswith('/memory-settings'):
-            if entered:
-                entered.set()
-            if release:
-                await release.wait()
-            if failure=='timeout':
-                await asyncio.sleep(1)
-            if failure=='unavailable':
-                return httpx.Response(503,json={'detail':{'code':'memory_storage_unavailable'}})
-            return httpx.Response(200,json={'enabled':failure!='disabled','version':1})
-        if request.url.path.endswith('/me/user-memories'):
-            if request.method=='POST':
-                body=json.loads(request.content)
-                saved={'entry_id':str(uuid4()),'version':1,'status':'active','text':body['text'],'app_data':body.get('app_data')}
-                values.append(saved)
-                return httpx.Response(200,json=saved)
-            if request.url.params.get('history_entry_id'):
-                entry=next(value for value in values if value['entry_id']==request.url.params['history_entry_id'])
-                return httpx.Response(200,json={'entry_id':entry['entry_id'],'current_version':entry['version'],
-                    'items':[entry],'next_offset':None})
-            offset,limit=int(request.url.params.get('offset',0)),int(request.url.params.get('limit',20))
-            return httpx.Response(200,json={'items':values[offset:offset+limit],
-                'next_offset':offset+limit if offset+limit<len(values) else None})
-        return await h.fake.handler(request)
+    async def settings(user_id):
+        """Delay or fail the actual local settings check before any model creation."""
+        assert user_id == h.user_a
+        events.append({'path':'memory.settings','user':user_id})
+        if entered:
+            entered.set()
+        if release:
+            await release.wait()
+        if failure == 'timeout':
+            await asyncio.sleep(1)
+        if failure == 'unavailable':
+            raise AssistantError('memory_storage_unavailable','无法读取记忆。',503)
+        if failure == 'disabled':
+            return {'enabled':False, 'version':1}
+        return await original_settings(user_id)
 
-    client._client=httpx.AsyncClient(base_url='http://nexus.test',transport=httpx.MockTransport(handler))
-    try:
-        yield events,values
-    finally:
-        await client._client.aclose()
-        client._client=original
+    async def page(user_id, *, offset=0, limit=20, history_entry_id=None):
+        """Use the real repository for writes and readbacks, or a test-owned list for simulated revisions."""
+        assert user_id == h.user_a
+        events.append({'path':'memory.list','user':user_id,'offset':offset})
+        if not values:
+            return await original_list(user_id,offset=offset,limit=limit,history_entry_id=history_entry_id)
+        if history_entry_id:
+            entry = next(row for row in values if row['entry_id']==history_entry_id)
+            return {'entry_id':history_entry_id,'current_version':entry['version'],'items':[entry],'next_offset':None}
+        limit = min(limit, page_size)
+        return {'items':values[offset:offset+limit],
+                'next_offset':offset+limit if offset+limit<len(values) else None}
+
+    async def send(request, **kwargs):
+        """Capture actual model inputs and ensure no preference is retrieved from the platform."""
+        assert '/me/user-memories' not in request.url.path and '/memory-settings' not in request.url.path
+        events.append({'path':request.url.path,'user':request.headers.get('x-external-user-id'),
+                       'body':json.loads(request.content) if request.content else None})
+        return await original_send(request, **kwargs)
+
+    with TemporaryDirectory() as directory:
+        key_path = Path(directory)/'memory.key'
+        key_path.write_bytes(Fernet.generate_key())
+        with (patch.object(store, 'key_path', key_path),
+              patch.object(store, 'application_memory_settings', settings),
+              patch.object(store, 'list_application_memory', page),
+              patch.object(client._client, 'send', send)):
+            yield events,values
 
 
 async def submit(h, text='明天带母亲去医院，给我出行建议。', key='task-memory-start'):
@@ -84,7 +101,11 @@ async def activate(h, identity):
 
 
 async def callback(h, row, operation, body, execution):
-    """Deliver fixed model output to the real callback for the same owned Agent."""
+    """Resolve the current operation's definition before submitting a tool call to the same Agent."""
+    if operation != 'resolve_operation_definitions':
+        uri = OperationCatalog(h.app).operations[operation].uri
+        resolved = await callback(h, row, 'resolve_operation_definitions', {'uris':[uri]}, 'schema-'+execution)
+        assert resolved.json()['execution_status'] == 'succeeded', resolved.text
     return await h.client.post('/internal/nexus/agent-responses',headers=tool_auth(h.settings),json={
         'protocol_version':'1','application_id':'personal_assistant','external_user_id':h.user_a,
         'run_id':row.nexus_run_id,'workflow_id':row.workflow_execution_id,'response_id':execution,
@@ -107,7 +128,7 @@ async def test_task_prefetch_precedes_first_model_input_and_preserves_sources(ha
         assert memory['result']['items'][0]['text']==fact['text']
         assert run.context_json['api_flow']['memory_sources'][0]['version']==2
         paths=[event['path'] for event in events]
-        assert paths.index('/api/v1/app/me/user-memories')<paths.index('/api/v1/app/runs')
+        assert paths.index('memory.list')<paths.index('/api/v1/app/runs')
         assert all(event['user']==h.user_a for event in events)
         assert h.fake.run_seq==1 and h.fake.workflow_seq==1
 
@@ -121,13 +142,13 @@ async def test_confirmed_empty_is_explicit_and_same_task_queries_do_not_hit_nexu
         snapshot=row.context_json['api_flow']['memory_prefetch']
         assert snapshot['confirmed_empty'] is True
         assert snapshot['result']['next_steps']==[]
-        reads=len([event for event in events if '/me/' in event['path']])
+        reads=len([event for event in events if event['path'].startswith('memory.')])
         for number in range(2):
             response=await callback(h,row,'recall_business_memory',{'query':'另一种出行表述'},'empty-'+str(number))
             assert response.json()['execution_status']=='succeeded',response.text
             data=response.json()['result']['data']
             assert data['items']==[] and data['cache']['scope']=='current_task'
-        assert len([event for event in events if '/me/' in event['path']])==reads
+        assert len([event for event in events if event['path'].startswith('memory.')])==reads
 
 
 async def test_no_match_or_partial_scan_is_not_treated_as_an_empty_account(harness):
@@ -165,7 +186,7 @@ async def test_prefetch_failure_or_disabled_never_becomes_empty_memory(harness,f
 
 
 async def test_replay_polling_and_concurrent_submission_share_one_prefetch(harness):
-    """The durable task key is claimed before remote reading, including overlapping HTTP requests."""
+    """The durable task key is claimed before reading local memory, including overlapping HTTP requests."""
     h=harness
     entered,release=asyncio.Event(),asyncio.Event()
     async with memory_upstream(h,entered=entered,release=release) as (events,_):
@@ -174,15 +195,15 @@ async def test_replay_polling_and_concurrent_submission_share_one_prefetch(harne
         try:
             duplicate=await submit(h)
             assert duplicate.status_code==202,duplicate.text
-            assert len([event for event in events if event['path'].endswith('/memory-settings')])==1
+            assert len([event for event in events if event['path']=='memory.settings'])==1
         finally:
             release.set()
         finished=await first
         assert finished.json()['local_run_id']==duplicate.json()['local_run_id']
-        count=len([event for event in events if '/me/' in event['path']])
+        count=len([event for event in events if event['path'].startswith('memory.')])
         assert (await submit(h)).json()['local_run_id']==finished.json()['local_run_id']
         await h.client.get('/api/v1/matters/intake/'+finished.json()['local_run_id'],headers=auth(h.token_a))
-        assert len([event for event in events if '/me/' in event['path']])==count
+        assert len([event for event in events if event['path'].startswith('memory.')])==count
         assert h.fake.run_seq==1
 
 
@@ -216,20 +237,20 @@ async def test_historical_memory_tool_bodies_are_not_reinjected_as_current_facts
     from assistant_api.services.operation_intake import message_history
     h=harness
     async with h.app.state.session_factory() as db:
-        db.add(NexusRun(user_id=h.user_a,purpose='matter_plan',idempotency_key='old-memory-history',status='pending',
-            request_text='母亲出行',
+        db.add(NexusRun(user_id=h.user_a,purpose='matter_plan',idempotency_key='old-memory-history',status='succeeded',
+            request_text='母亲出行', completed_at=datetime.now(UTC),
+            result_json={'final_text':'{"decision":"answer","answer":"收到。"}'},
             context_json={'caller_processed':True,'text':'母亲出行','api_flow':{'history':[],
                 'receipts':[{'operation_id':'recall_business_memory','data':{'text':'旧的私人偏好原话'}}]}}))
         await db.commit()
         user=await db.get(User,h.user_a)
         result=await message_history(db,user,'母亲出行',None)
-        assert result and result[0]['references']==[]
+        assert result and '母亲出行' in json.dumps(result,ensure_ascii=False)
+        assert '旧的私人偏好原话' not in json.dumps(result,ensure_ascii=False)
 
 
 async def test_full_valid_user_input_can_be_used_for_prefetch_without_truncating_the_task(harness, tmp_path):
     """Recall an Assistant-owned preference at the end of a long input and send the full current message."""
-    from cryptography.fernet import Fernet
-
     key_path = tmp_path / 'memory.key'
     key_path.write_bytes(Fernet.generate_key())
     harness.app.state.memory_store.key_path = key_path
@@ -317,13 +338,16 @@ async def test_changed_prefetched_version_prevents_a_dependent_business_write(ha
     from sqlalchemy import func
     from assistant_api.models import MatterTodo
     h=harness
-    fact={'entry_id':str(uuid4()),'version':1,'status':'active','text':'母亲出行需要携带材料'}
+    fact={'entry_id':str(uuid4()),'version':1,'status':'active','text':'母亲出行需要携带材料，准备需要15分钟'}
     async with memory_upstream(h,[fact]) as (_,values):
         response=await submit(h,text='读取母亲出行记忆并创建携带就医材料的待办。')
         row=await activate(h,response.json()['local_run_id'])
         values[0]['version']=2
-        write=await callback(h,row,'create_todo',{'title':'携带就医材料','idempotency_key':'prefetch-version-write'},'write-after-change')
-        assert write.json()['execution_status']=='rejected',write.text
-        assert write.json()['error']['code']=='business_memory_changed'
+        write=await callback(h,row,'create_todo',{'title':'携带就医材料','idempotency_key':'prefetch-version-write',
+            'memory_defaults':{'estimated_duration_minutes':{'entry_id':fact['entry_id'],'version':1,
+                'source_quote':fact['text'],'value':15,'reason':'按准备材料的时间安排。'}}},'write-after-change')
+        assert write.json()['execution_status']=='failed',write.text
+        assert write.json()['error']['code']=='preference_selection_unresolved'
+        assert 'memory_changed' in write.json()['error']['message'], write.text
         async with h.app.state.session_factory() as db:
             assert await db.scalar(select(func.count()).select_from(MatterTodo))==0
