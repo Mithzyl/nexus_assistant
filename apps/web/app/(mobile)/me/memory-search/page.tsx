@@ -11,7 +11,7 @@ import { useAuth } from "@/components/mobile/providers";
 import { LoginLink, EmptyState, PageShell, Pill } from "@/components/mobile/ui";
 import { PrimaryButton } from "@/components/mobile/buttons";
 
-/** Show the owner's saved text and review state without exposing internal fields or implying automatic use. */
+/** Show saved text and review state, with a single-line search control on narrow screens. */
 export default function MemorySearchPage() {
   const { state } = useAuth();
   const signedIn = state === "signedIn";
@@ -89,7 +89,10 @@ export default function MemorySearchPage() {
             />
           </label>
           <PrimaryButton onClick={() => void search()} busy={busy} disabled={busy}>
-            <Search size={14} /> {busy ? "正在检索…" : "检索"}
+            <span className="flex items-center gap-6">
+              <Search size={14} aria-hidden="true" />
+              {busy ? "正在检索…" : "检索"}
+            </span>
           </PrimaryButton>
 
           {error ? (
