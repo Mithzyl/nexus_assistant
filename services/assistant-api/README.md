@@ -187,7 +187,33 @@ SELECT start, end, ai_state, ai_summary, ai_error FROM windows ORDER BY start DE
 
 采集器生成摘要中的数字和状态，模型仅接收脱敏的统计及异常信号并补充简短建议。查看当前是否仍需动作时同时核对 `current_alerts` 和实时告警表 `alert_state`。业务异常为零时，仍可能有数据库或工作进程告警。
 
-AI 摘要默认关闭。可选的 `compose.summary.yaml` 需要 Nexus 的用户 API 身份验证已启用，并提供专用于运维的用户编号和具有执行权限的 API 密钥文件。配置 `ASSISTANT_SUMMARY_NEXUS_URL`、`ASSISTANT_SUMMARY_USER_ID`、`ASSISTANT_SUMMARY_KEY_FILE`，可选覆盖 `ASSISTANT_SUMMARY_PROVIDER` 和 `ASSISTANT_SUMMARY_MODEL`。地址须从采集器容器可达。采集器只发送窗口聚合，保存摘要正文及处理状态。授权失败、限流、响应格式错误和传输结果未知分别记录。已尝试的窗口保留其结果，不自动再次请求模型。AI 摘要的开关独立于业务的自动通勤 AI 开关。
+#### 日志摘要的专用代理与重建
+
+AI 摘要默认关闭。只使用 `compose.release.yaml` 时，采集器写入本地统计，不挂载摘要密钥。要保留线上摘要功能，构建、检查和启动时同时指定 `compose.release.yaml` 和 `compose.summary.yaml`。两个文件使用同一个 `ASSISTANT_RELEASE_IMAGE`，自动通勤开关独立。
+
+- 将 `ASSISTANT_SUMMARY_KEY_FILE` 指向专用运维账号的密钥文件，授予 Nexus 的 `execute` 权限。文件只读挂载给采集器，按运行用户设置读取权限。Nexus 从密钥确定账号。无需配置 `ASSISTANT_SUMMARY_USER_ID`，旧参数 `--ai-user-id` 仅检查格式。
+- 采集器只加入内部网络 `operations_summary`，通过 `http://nexus:8000` 访问 `operations_summary_proxy`，不读取旧的 `ASSISTANT_SUMMARY_NEXUS_URL`。代理只读挂载 [operations-nexus-proxy.conf](operations-nexus-proxy.conf)，不发布宿主端口。只有代理同时加入 Nexus 的现有网络，默认名为 `nexuspilot_application`，可用 `ASSISTANT_SUMMARY_NEXUS_NETWORK` 指定。该网络内须能解析并访问 `nexuspilot-api-1:8000`。代理的 `/healthz` 转发到上游 `/health`，采集器自身的健康检查独立于上游。
+- 摘要默认使用 `ASSISTANT_SUMMARY_MODEL=auto`、`--reasoning-effort low`、`ASSISTANT_SUMMARY_MAX_OUTPUT_TOKENS=2400`。先检查旧环境是否覆盖了模型或输出上限。选择 `auto` 时请求省略供应商，由 Nexus 选择模型。固定模型需同时设置 `ASSISTANT_SUMMARY_PROVIDER` 和 `ASSISTANT_SUMMARY_MODEL`。
+
+在本目录设置下文发布变量，沿用原 Compose 项目名和运维数据目录。使用支持 `!reset` 的 Docker Compose，先检查合并配置再构建镜像。以下命令不会启动服务。
+
+```sh
+docker compose -f compose.release.yaml -f compose.summary.yaml config --quiet
+docker compose -f compose.release.yaml -f compose.summary.yaml build backend
+```
+
+发布摘要功能时，等当前采集结束，再用相同的项目名和两个文件执行 `up -d --no-build --wait operations_summary_proxy collector`。采集器与代理应成对切换或回退。核对两个容器健康状态和下一次正常调度的 `windows` 记录，不重发历史时段。
+
+#### 低推理强度与空正文重试
+
+专用代理只转发健康检查和以下账号、会话、轮次及生成请求。代理不自动重发请求。
+
+1. `GET /api/v1/auth/me` 核实专用个人密钥的账号和执行权限。按统计起点的 UTC 日期用 `POST /api/v1/sessions` 取得当天的运维会话。该账号只供采集器使用。
+2. 每次生成用 `POST /api/v1/sessions/{session_id}/turns` 保存固定文字「运维摘要」，同时创建属于该消息的运行。只有新建的匹配消息可触发生成。用 `POST /api/v1/responses` 传入运行和消息编号、`reasoning.effort=low`、`max_output_tokens` 和当期脱敏统计。统计仅作为当次附加输入，避免后续时段重复带入历史数据。Nexus 负责更新运行状态。按运维账号、起止时间、`run_type=operations_summary`、`request_type=generation` 及是否关联消息核对调用和结束时间。
+3. 只在正常结束、没有工具调用且明确返回空正文，或模型接口返回 502 且错误类型为 `response_parse_error`、说明完全匹配 `Chat response contains no text or tool output.` 时重试一次。重试建立独立运行，仍使用同一份统计，可能产生第二次费用。日志标记为 `summary_empty_retry`。两次均为空时记为 `failed` 和 `upstream_empty_summary`。
+4. 非空正文通过安全检查才写入 `ai_summary`，并设置 `ai_state='saved'`、清空 `ai_error`。其他解析错误、普通 502、内容截断、过滤、拒答、包含工具请求等均不重试。连接中断或响应超时记为 `unknown`。同一时段只领取一次，重复轮询和进程重启不会补发。
+
+未指定推理强度的旧命令仍使用 `/v1/chat/completions`，需使用对应的旧代理。该接口只在成功响应明确为空时允许再请求一次。低强度模式不自动切回旧接口。
 
 ### Docker 发布准备
 

@@ -1,5 +1,65 @@
 services:
   collector:
-    command: ["python","-m","assistant_api.operations_collector","--spool","/var/log/assistant-events","--store","/var/lib/assistant-operations","--nexus-url","${ASSISTANT_SUMMARY_NEXUS_URL:?}","--ai-key-file","/run/assistant-summary/nexus.key","--ai-user-id","${ASSISTANT_SUMMARY_USER_ID:?}","--provider","${ASSISTANT_SUMMARY_PROVIDER:-opencode}","--model","${ASSISTANT_SUMMARY_MODEL:-glm-5.3-flash}"]
+    # Allow a confirmed empty response and its one retry to finish during a graceful stop.
+    stop_grace_period: 100s
+    # Keep collecting events even if Nexus is unhealthy. Only the proxy joins both networks.
+    depends_on:
+      operations_summary_proxy:
+        condition: service_started
+    extra_hosts: !reset []
+    networks: [operations_summary]
+    command:
+      - python
+      - -m
+      - assistant_api.operations_collector
+      - --spool
+      - /var/log/assistant-events
+      - --store
+      - /var/lib/assistant-operations
+      - --nexus-url
+      - "http://nexus:8000"
+      - --ai-key-file
+      - /run/assistant-summary/nexus.key
+      - "--max-output-tokens=${ASSISTANT_SUMMARY_MAX_OUTPUT_TOKENS:-2400}"
+      - "--model=${ASSISTANT_SUMMARY_MODEL:-auto}"
+      - --reasoning-effort
+      - low
+      - "--provider=${ASSISTANT_SUMMARY_PROVIDER:-}"
     volumes:
       - {type: bind, source: "${ASSISTANT_SUMMARY_KEY_FILE:?}", target: /run/assistant-summary/nexus.key, read_only: true, bind: {create_host_path: false}}
+
+  operations_summary_proxy:
+    image: nginx:1.28-alpine
+    entrypoint: ["nginx", "-c", "/etc/nginx/operations-nexus-proxy.conf", "-g", "daemon off;"]
+    user: nginx
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    volumes:
+      - type: bind
+        source: ./operations-nexus-proxy.conf
+        target: /etc/nginx/operations-nexus-proxy.conf
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      operations_summary:
+        aliases: [nexus]
+      nexus_application: {}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "4", "-O", "/dev/null", "http://127.0.0.1:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  operations_summary:
+    internal: true
+  nexus_application:
+    external: true
+    name: "${ASSISTANT_SUMMARY_NEXUS_NETWORK:-nexuspilot_application}"

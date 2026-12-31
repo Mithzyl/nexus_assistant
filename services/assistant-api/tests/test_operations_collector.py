@@ -1,7 +1,11 @@
 """Verify persisted aggregation, distinct alert transitions and summary replay safety."""
 from datetime import UTC, datetime
 import json
+import os
+from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 
 import httpx
 import pytest
@@ -9,6 +13,335 @@ import pytest
 from assistant_api.operations_collector import (
     SCHEMA, NexusSummarizer, close_windows, evaluate_alerts, ingest, summarize_next,
 )
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Docker Compose is needed to resolve the release files")
+def test_summary_release_is_opt_in_and_forces_the_dedicated_proxy(tmp_path):
+    """Resolve the actual Compose merge without a daemon, real credentials or a developer .env file."""
+    root = Path(__file__).resolve().parents[1]
+    env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+    env.update({
+        "ASSISTANT_UID": "1000", "ASSISTANT_GID": "1000", "ASSISTANT_RELEASE_IMAGE": "assistant:test",
+        "ASSISTANT_SUMMARY_KEY_FILE": str(tmp_path / "summary.key"),
+        "ASSISTANT_SUMMARY_NEXUS_URL": "https://old-address.invalid",
+    })
+    for name in ("CONFIG", "MEMORY_KEY", "DATA", "SPOOL", "OPERATIONS"):
+        env[f"ASSISTANT_RELEASE_{name}"] = str(tmp_path / name.lower())
+    compose = ["docker", "compose", "--env-file", os.devnull, "-p", "summary-check", "-f", "compose.release.yaml"]
+    if subprocess.run(["docker", "compose", "version"], env=env, capture_output=True).returncode:
+        pytest.skip("Docker Compose plugin is unavailable")
+
+    def config(*overlay):
+        """Read the effective project, including inherited commands, mounts and networks."""
+        output = subprocess.check_output([*compose, *overlay, "config", "--format", "json"], cwd=root, env=env)
+        return json.loads(output)
+
+    release = config()["services"]
+    assert "operations_summary_proxy" not in release
+    assert "--ai-key-file" not in release["collector"]["command"]
+    combined = config("-f", "compose.summary.yaml")
+    services = combined["services"]
+    assert services["backend"] == release["backend"]
+    collector, proxy = services["collector"], services["operations_summary_proxy"]
+    command = collector["command"]
+    assert command[command.index("--nexus-url") + 1] == "http://nexus:8000"
+    assert command[command.index("--reasoning-effort") + 1] == "low"
+    assert "--model=auto" in command and "--provider=" in command and "--max-output-tokens=2400" in command
+    assert set(collector["networks"]) == {"operations_summary"} and not collector.get("extra_hosts")
+    assert combined["networks"]["operations_summary"]["internal"]
+    assert set(proxy["networks"]) == {"operations_summary", "nexus_application"}
+    assert "nexus" in proxy["networks"]["operations_summary"]["aliases"]
+    network = combined["networks"]["nexus_application"]
+    assert network["external"] and network["name"] == "nexuspilot_application"
+    assert not proxy.get("ports") and proxy["read_only"] and proxy["healthcheck"]["test"]
+    assert "operations_summary_proxy" in collector["depends_on"]
+    key_path = command[command.index("--ai-key-file") + 1]
+    key_mounts = [(name, mount["target"], mount["read_only"]) for name, service in services.items()
+                  for mount in service.get("volumes", []) if mount["source"] == env["ASSISTANT_SUMMARY_KEY_FILE"]]
+    assert key_mounts == [("collector", key_path, True)]
+    assert len(proxy["volumes"]) == 1
+    mount = proxy["volumes"][0]
+    assert mount["read_only"] and mount["target"] in proxy["entrypoint"]
+    assert Path(mount["source"]) == root / "operations-nexus-proxy.conf"
+    assert Path(mount["source"]).is_file()
+    env["ASSISTANT_SUMMARY_NEXUS_NETWORK"] = "isolated-nexus"
+    assert config("-f", "compose.summary.yaml")["networks"]["nexus_application"]["name"] == "isolated-nexus"
+
+
+@pytest.mark.parametrize(("provider", "model", "expected"), [
+    (None, "auto", "auto"),
+    ("openai", "auto", "auto"),
+    ("", "default", "default"),
+    ("openai", "gpt-6.1-terra", "openai/gpt-6.1-terra"),
+])
+def test_summary_routes_one_sanitized_window_and_persists_text(tmp_path, monkeypatch, provider, model, expected):
+    """Require one Nexus-managed chat per window, even after reopening the local database."""
+    owner = "11111111-1111-4111-8111-111111111111"
+    key = tmp_path / "test.key"
+    key.write_text(f"np_{owner}." + "x" * 36)
+    sent = []
+    aggregate = {"snapshot_count": 4, "http_status_counts": {"200": 7}, "incident_counts": {}}
+
+    def answer(request):
+        """Forbid generic Run creation, tools, client-supplied identities and workspace history."""
+        sent.append(request.url.path)
+        assert request.method == "POST" and request.url.path == "/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer " + key.read_text()
+        payload = json.loads(request.content)
+        assert "x-application-id" not in request.headers
+        assert set(payload) == {"model", "messages", "stream", "max_completion_tokens"}
+        assert payload["model"] == expected and payload["stream"] is False
+        assert payload["max_completion_tokens"] == 700
+        instruction, message = payload["messages"]
+        assert instruction["role"] == "system" and "不猜原因" in instruction["content"]
+        assert message["role"] == "user" and json.loads(message["content"]) == aggregate
+        assert owner not in request.content.decode()
+        return httpx.Response(200, json={"object": "chat.completion", "model": expected, "choices": [{
+            "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "共 7 次请求，均成功。"},
+        }]})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(answer), **kwargs))
+    summarize = NexusSummarizer("http://nexus", key, owner, provider, model)
+    db = sqlite3.connect(tmp_path / "operations.sqlite3")
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO windows(start,end,aggregate,last_event_id) VALUES (900,1800,?,1)", (json.dumps(aggregate),))
+    summarize_next(db, summarize, 1805, seconds=900)
+    db.close()
+    db = sqlite3.connect(tmp_path / "operations.sqlite3")
+    summarize_next(db, summarize, 1810, seconds=900)
+    assert db.execute("SELECT ai_state,ai_summary,ai_error FROM windows").fetchone() == ("saved", "共 7 次请求，均成功。", None)
+    db.close()
+    assert sent == ["/v1/chat/completions"]
+
+
+@pytest.mark.parametrize(("outcome", "state", "error"), [
+    ("timed_out", "unknown", "upstream_transport_unknown"),
+    ("timeout", "failed", "upstream_timeout"),
+    ("provider_unavailable", "failed", "upstream_model_unavailable"),
+    ("permission_denied", "failed", "upstream_auth_failed"),
+    ("invalid_json", "failed", "invalid_summary"),
+    ("wrong_shape", "failed", "invalid_summary"),
+    ("length", "failed", "invalid_summary"),
+    ("content_filter", "failed", "invalid_summary"),
+    ("tool_calls", "failed", "invalid_summary"),
+    ("unsafe", "failed", "invalid_summary"),
+])
+def test_summary_never_replays_or_keeps_partial_text(tmp_path, monkeypatch, outcome, state, error):
+    """Reject uncertain, incomplete or unsafe replies without falling back to an unmanaged Run."""
+    key = tmp_path / "test.key"
+    key.write_text("np_11111111-1111-4111-8111-111111111111." + "x" * 36)
+    paths = []
+
+    def respond(request):
+        """Return Nexus's public error format or an unusable chat completion."""
+        paths.append(request.url.path)
+        assert json.loads(request.content)["max_completion_tokens"] == 2400
+        if outcome == "timed_out":
+            raise httpx.ReadTimeout("fixture", request=request)
+        codes = {"timeout": 504, "provider_unavailable": 503, "permission_denied": 403}
+        if outcome in codes:
+            return httpx.Response(codes[outcome], json={"error": {"type": outcome, "message": "PRIVATE_FIXTURE"}})
+        if outcome == "invalid_json":
+            return httpx.Response(200, content=b"not-json")
+        if outcome == "wrong_shape":
+            return httpx.Response(200, json={"choices": [None]})
+        message = {"role": "assistant", "content": "PRIVATE_FIXTURE"}
+        if outcome == "tool_calls":
+            message["tool_calls"] = [{"type": "function"}]
+        if outcome == "unsafe":
+            message["content"] = "https://private.example.test"
+        reason = outcome if outcome in ("length", "content_filter") else "stop"
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": reason}]})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    summarize = NexusSummarizer("http://nexus", key, max_output_tokens=2400)
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO windows(start,end,aggregate,last_event_id) VALUES (900,1800,'{}',1)")
+    summarize_next(db, summarize, 1805, seconds=900)
+    summarize_next(db, summarize, 1810, seconds=900)
+    assert db.execute("SELECT ai_state,ai_error,ai_summary FROM windows").fetchone() == (state, error, None)
+    db.close()
+    assert paths == ["/v1/chat/completions"]
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("rate_limited", "upstream_rate_limited"),
+    ("provider_not_configured", "upstream_model_unavailable"),
+    ("unrecognized", "upstream_http_failure"),
+])
+def test_summary_classifies_nexus_503_without_replaying_or_storing_raw_errors(kind, expected):
+    """Keep safe error categories on a pool failure without resubmitting a failed window."""
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO windows(start,end,aggregate,last_event_id) VALUES (900,1800,'{}',1)")
+    calls = []
+    def reject(payload, window):
+        """Simulate the stable public error returned by Nexus for provider or pool failures."""
+        calls.append(window)
+        httpx.Response(503, request=httpx.Request("POST", "http://nexus/v1/chat/completions"),
+                       json={"error": {"type": kind, "message": "PRIVATE_FIXTURE"}}).raise_for_status()
+
+    summarize_next(db, reject, 1805, seconds=900)
+    summarize_next(db, reject, 1810, seconds=900)
+    assert db.execute("SELECT ai_state,ai_error,ai_summary FROM windows").fetchone() == ("failed", expected, None)
+    db.close()
+    assert calls == [900]
+
+
+@pytest.mark.parametrize(("empty", "expected_count"), [(True, 2), (False, 1)])
+def test_stateless_empty_content_is_distinct_from_redacted_502(tmp_path, monkeypatch, empty, expected_count):
+    """Legacy stateless summaries can retry a blank completion but cannot infer why Nexus returned 502."""
+    key = tmp_path / "test.key"
+    key.write_text("np_11111111-1111-4111-8111-111111111111." + "x" * 36)
+    requests = []
+
+    def complete(request):
+        """Send a second usable completion only if the client retries a confirmed blank."""
+        requests.append(request.url.path)
+        if not empty:
+            return httpx.Response(502, json={"error": {"type": "provider_error", "message": "provider error"}})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": " " if len(requests) == 1 else "报告已生成。",
+        }}]})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(complete), **kwargs))
+    summarize = NexusSummarizer("http://nexus", key)
+    if empty:
+        assert summarize({}, 900) == "报告已生成。"
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            summarize({}, 900)
+    assert requests == ["/v1/chat/completions"] * expected_count
+
+
+@pytest.mark.parametrize(("responses", "state", "error"), [
+    (["ok"], "saved", None),
+    (["no_output", "ok"], "saved", None),
+    (["whitespace", "ok"], "saved", None),
+    (["empty", "no_output"], "failed", "upstream_empty_summary"),
+    (["no_output", "timed_out"], "unknown", "upstream_transport_unknown"),
+    (["no_output", "generic"], "failed", "upstream_http_failure"),
+    (["different_parse_failure"], "failed", "upstream_http_failure"),
+    (["generic"], "failed", "upstream_http_failure"),
+    (["wrong_code"], "failed", "upstream_http_failure"),
+    (["wrong_status"], "failed", "upstream_model_unavailable"),
+    (["session_error"], "failed", "upstream_http_failure"),
+    (["turn_error"], "failed", "upstream_http_failure"),
+    (["timed_out"], "unknown", "upstream_transport_unknown"),
+    (["missing"], "failed", "invalid_summary"),
+    (["bad_shape"], "failed", "invalid_summary"),
+    (["length"], "failed", "invalid_summary"),
+    (["blocked"], "failed", "invalid_summary"),
+    (["tools"], "failed", "invalid_summary"),
+    (["unsafe"], "failed", "invalid_summary"),
+    (["owner_mismatch"], "failed", "invalid_summary"),
+    (["replayed"], "failed", "invalid_summary"),
+])
+def test_low_effort_window_only_retries_explicit_empty_output(tmp_path, monkeypatch, responses, state, error):
+    """Verify low-effort, anchored auto requests, exact empty evidence, and durable replay prevention."""
+    owner = "11111111-1111-4111-8111-111111111111"
+    session = "22222222-2222-4222-8222-222222222222"
+    key = tmp_path / "test.key"
+    key.write_text(f"np_{owner}." + "x" * 36)
+    attempts, turns, sessions = [], [], []
+    aggregate = {"snapshot_count": 15, "http_status_counts": {"200": 83}}
+    empty_error = {"type": "response_parse_error", "message": "Chat response contains no text or tool output."}
+
+    def respond(request):
+        """Distinguish failures before dispatch from explicit model errors after a saved turn."""
+        path = request.url.path
+        assert request.headers["authorization"] == "Bearer " + key.read_text()
+        if path == "/api/v1/auth/me":
+            assert request.method == "GET"
+            return httpx.Response(200, json={"user_id": owner, "authentication_method": "personal_api_key",
+                                             "scopes": ["execute"]})
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        if path == "/api/v1/sessions":
+            sessions.append(payload["idempotency_key"])
+            assert payload["user_id"] == owner and "snapshot_count" not in str(payload)
+            if responses[0] == "session_error":
+                return httpx.Response(502, json={"error": empty_error})
+            return httpx.Response(201, json={"user_id": "other" if responses[0] == "owner_mismatch" else owner,
+                                             "session_id": session, "status": "active"})
+        if path == f"/api/v1/sessions/{session}/turns":
+            assert payload["user_id"] == owner and "snapshot_count" not in str(payload)
+            assert payload["run_type"] == "operations_summary"
+            if responses[0] == "turn_error":
+                return httpx.Response(502, json={"error": empty_error})
+            turns.append(payload["idempotency_key"])
+            number = len(turns)
+            run_id = f"33333333-3333-4333-8333-{number:012}"
+            return httpx.Response(200 if responses[0] == "replayed" else 201, json={
+                "run": {"run_id": run_id, "user_id": owner, "session_id": session, "status": "pending",
+                        "run_type": payload["run_type"]},
+                "message": {"message_id": f"44444444-4444-4444-8444-{number:012}", "session_id": session,
+                            "role": "user", "run_id": run_id, "content_text": payload["content_text"]},
+            })
+        assert path == "/api/v1/responses"
+        assert payload["model"] == "auto" and "provider" not in payload and not payload.get("tools")
+        assert payload["reasoning"] == {"enabled": True, "effort": "low"}
+        assert payload["max_output_tokens"] == 2400 and payload["append_input_to_context"] is True
+        assert payload["run_id"] == f"33333333-3333-4333-8333-{len(turns):012}"
+        assert payload["current_user_message_id"] == f"44444444-4444-4444-8444-{len(turns):012}"
+        assert payload["run_id"] in payload["idempotency_key"]  # Global across Nexus accounts.
+        assert json.loads(payload["input"]) == aggregate and owner not in request.content.decode()
+        outcome = responses[len(attempts)]
+        attempts.append(payload["idempotency_key"])
+        if outcome == "timed_out":
+            raise httpx.ReadTimeout("fixture", request=request)
+        if outcome in {"no_output", "different_parse_failure", "generic", "wrong_code", "wrong_status"}:
+            kind = dict(empty_error)
+            if outcome == "different_parse_failure":
+                kind["message"] = "Chat response has no terminal finish reason."
+            if outcome == "generic":
+                kind = {"type": "provider_error", "message": "provider error"}
+            if outcome == "wrong_code":
+                kind["type"] = "invalid_request"
+            if outcome == "wrong_status":
+                return httpx.Response(503, json={"error": dict(kind, type="provider_unavailable")})
+            return httpx.Response(502, json={"error": kind})
+        body = {"status": "completed", "finish_reason": "stop", "tool_calls": [], "output_text": ""}
+        if outcome == "ok":
+            body["output_text"] = "已采集 15 次。"
+        if outcome == "whitespace":
+            body["output_text"] = "　\n"
+        if outcome == "missing":
+            del body["output_text"]
+        if outcome == "bad_shape":
+            body["output_text"] = {}
+        if outcome == "length":
+            body["finish_reason"] = "length"
+        if outcome == "blocked":
+            body["finish_reason"] = "content_filter"
+        if outcome == "tools":
+            body["tool_calls"] = [{"name": "PRIVATE_FIXTURE"}]
+        if outcome == "unsafe":
+            body["output_text"] = "https://private.example.test"
+        return httpx.Response(200, json=body)
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    summarize = NexusSummarizer("http://nexus", key, max_output_tokens=2400, reasoning_effort="low")
+    database = tmp_path / "operations.sqlite3"
+    db = sqlite3.connect(database)
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO windows(start,end,aggregate,last_event_id) VALUES (900,1800,?,1)", (json.dumps(aggregate),))
+    summarize_next(db, summarize, 1805, seconds=900)
+    db.close()
+    db = sqlite3.connect(database)
+    summarize_next(db, summarize, 1810, seconds=900)
+    assert db.execute("SELECT ai_state,ai_error,ai_summary FROM windows").fetchone() == (
+        state, error, "已采集 15 次。" if state == "saved" else None)
+    db.close()
+    expected = 0 if responses[0] in {"session_error", "turn_error", "owner_mismatch", "replayed"} else len(responses)
+    assert len(sessions) == 1
+    assert len(attempts) == len(set(attempts)) == expected
+    assert len(turns) == len(set(turns)) == (1 if responses[0] == "replayed" else expected)
 
 
 def test_collect_sanitize_alert_recover_and_save_summary(tmp_path):
@@ -136,19 +469,17 @@ def test_summary_distinguishes_historical_counts_from_current_health(monkeypatch
 
     def reply(request):
         """Inspect the model input while substituting a network-free recommendation."""
-        if request.url.path == "/api/v1/runs":
-            return httpx.Response(201, json={"run_id": "22222222-2222-4222-8222-222222222222"})
-        assert request.url.path == "/api/v1/responses"
-        facts = json.loads(json.loads(request.content)["input"])
+        messages = json.loads(request.content)["messages"]
+        facts = json.loads(messages[-1]["content"])
         assert "queues" not in str(facts) and "recent" not in str(facts)
         assert facts["business_issues"] == report["business_issues"]
         assert facts["http_requests"]["failed"] == 0 and facts["database_alert_samples"] == 0
-        return httpx.Response(200, json={"status":"completed", "output_text":"历史问题无需重复处理。"})
+        return httpx.Response(200, json={"choices": [{"finish_reason":"stop","message":{
+            "role":"assistant","content":"历史问题无需重复处理。"}}]})
 
     client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs))
-    text = NexusSummarizer("http://nexus", key, "11111111-1111-4111-8111-111111111111",
-                           "fixture", "summary-test")(report, start)
+    text = NexusSummarizer("http://nexus", key)(report, start)
     assert all(part in text for part in ("254", "失败 0", "累计", "22", "3", "新增 0", "需处理 0", "历史问题无需重复处理"))
 
 

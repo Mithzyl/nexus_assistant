@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import UTC, datetime
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -464,8 +465,30 @@ def _summary_report(facts, analysis):
     return _summary_text("".join(lines) + "\n" + analysis)
 
 
+class EmptySummary(ValueError):
+    """Only a confirmed absence of usable text with no other output permits one new model request."""
+
+
+def _completion_text(message, field):
+    """Treat explicitly empty text differently from a missing field, malformed type or unsafe prose."""
+    if field in message:
+        text = message[field]
+        if text is None or (isinstance(text, str) and not text.strip()):
+            raise EmptySummary("upstream_empty_summary")
+        return _summary_text(text)
+    raise ValueError("invalid_nexus_response")
+
+
+def _nexus_id(body, field):
+    """Validate each server-issued identifier before using it in an endpoint or associating a turn."""
+    identifier = body.get(field)
+    if not isinstance(identifier, str) or not UUID.fullmatch(identifier):
+        raise ValueError("invalid_nexus_identity")
+    return identifier
+
+
 class NexusSummarizer:
-    """Send aggregate-only, tool-free completion requests with a dedicated Nexus execute key."""
+    """Submit aggregate-only summaries using the dedicated personal key and a Nexus-owned run."""
 
     instruction = (
         "只分析本次最后一份运维数据，用中文给出一句简短判断或操作建议，不猜原因或用户数据。"
@@ -478,46 +501,164 @@ class NexusSummarizer:
         "统计为 null 时说明缺少相应采样。确有异常时指出要核查的对象，不建议重发结果未知的操作。"
     )
 
-    def __init__(self, url, key_file, owner, provider, model):
-        """Validate destination and keep credentials outside command arguments and logs."""
+    def __init__(self, url, key_file, owner=None, provider=None, model="auto", *, max_output_tokens=700,
+                 reasoning_effort=None):
+        """Keep existing stateless installations compatible. Explicit low effort uses anchored Responses."""
         parsed=urlsplit(url)
         if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password
                 or parsed.query or parsed.fragment or parsed.path not in ('','/')):
             raise ValueError('invalid_nexus_origin')
         if parsed.scheme=='http' and parsed.hostname not in ('127.0.0.1','::1','localhost','host.docker.internal','host-gateway','nexus'):
             raise ValueError('plaintext_nexus_origin')
-        self.url=url.rstrip('/')+'/api/v1'
+        self.url=url.rstrip('/')
         self.key=key_file.read_text().strip()
-        if not re.fullmatch(r'np_[0-9a-f-]{36}\.[A-Za-z0-9_-]{32,}',self.key) or not owner or not UUID.fullmatch(owner):
+        if not re.fullmatch(r'np_[0-9a-f-]{36}\.[A-Za-z0-9_-]{32,}',self.key):
             raise ValueError('invalid_nexus_execute_key')
-        self.owner=owner
-        self.provider=provider
-        self.model=model
+        # Existing deployments may pass the old argument. Nexus derives the actual
+        # owner solely from the key and rejects user_id on its standard endpoint.
+        if owner is not None and not UUID.fullmatch(owner):
+            raise ValueError("invalid_nexus_owner")
+        use_pool = model in ("auto", "default")
+        if not model or (not use_pool and not provider):
+            raise ValueError("invalid_nexus_model_selection")
+        self.provider = None if use_pool else provider
+        self.model = model
+        if reasoning_effort not in (None, "low"):
+            raise ValueError("invalid_summary_reasoning")
+        self.reasoning_effort = reasoning_effort
+        if max_output_tokens < 1:
+            raise ValueError("invalid_summary_output_budget")
+        self.max_output_tokens = max_output_tokens
 
     def __call__(self, summary, window):
-        """Send only anonymous facts and append the assessment to the verified counts."""
+        """Retry inside the original claim only. Never replay a timeout, redacted error or rejected text."""
         facts = _summary_facts(summary)
-        with httpx.Client(timeout=40,trust_env=False,follow_redirects=False,
-                          headers={'Authorization':'Bearer '+self.key}) as client:
-            response=client.post(self.url+'/runs',json={'user_request':'Assistant 运维聚合摘要','user_id':self.owner,'run_type':'operations_summary'})
-            response.raise_for_status()
-            run=response.json()['run_id']
-            if not isinstance(run,str) or not UUID.fullmatch(run):
-                raise ValueError('invalid_nexus_run')
-            result=client.post(self.url+'/responses',json={
-                'run_id':run,'provider':self.provider,'model':self.model,'tools':[],
-                'input':_encode(facts),'instructions':self.instruction,
-                'append_input_to_context':False,'max_output_tokens':700,'timeout_seconds':30,
-                'idempotency_key':f'assistant-operations-{window}','stream':False})
-            result.raise_for_status()
-            body=result.json()
-            if body.get('status')!='completed' or body.get('tool_calls'):
-                raise ValueError('invalid_nexus_response')
-            return _summary_report(facts, _summary_text(body.get('output_text')))
+        aggregate = _encode(facts)
+        with httpx.Client(base_url=self.url, timeout=40, trust_env=False, follow_redirects=False,
+                          headers={"Authorization": "Bearer " + self.key}) as client:
+            session = self._operations_session(client, window) if self.reasoning_effort else None
+            for attempt in (1, 2):
+                try:
+                    if session:
+                        analysis = self._response(client, session, aggregate, window, attempt)
+                    else:
+                        analysis = self._chat(client, aggregate)
+                    return _summary_report(facts, analysis)
+                except EmptySummary:
+                    if attempt == 2:
+                        raise
+                    logging.getLogger(__name__).warning("summary_empty_retry window=%s", window)
+
+    def _chat(self, client, aggregate):
+        """Keep the standard text API for installations without an explicit effort or session proxy."""
+        payload = {
+            "model": f"{self.provider}/{self.model}" if self.provider else self.model,
+            "messages": [
+                {"role": "system", "content": self.instruction},
+                {"role": "user", "content": aggregate},
+            ],
+            "stream": False,
+            "max_completion_tokens": self.max_output_tokens,
+        }
+        response = client.post("/v1/chat/completions", json=payload)
+        response.raise_for_status()
+        body = _dict(response.json())
+        choices = body.get("choices")
+        if body.get("error") or not isinstance(choices, list) or len(choices) != 1:
+            raise ValueError("invalid_nexus_response")
+        choice = _dict(choices[0])
+        message = _dict(choice.get("message"))
+        if (choice.get("finish_reason") != "stop" or message.get("role") != "assistant"
+                or message.get("tool_calls") or message.get("function_call") or message.get("refusal")):
+            raise ValueError("invalid_nexus_response")
+        return _completion_text(message, "content")
+
+    def _operations_session(self, client, window):
+        """Bind a UTC day's fixed prompts to the key owner. Never put aggregates in session messages."""
+        identity = _dict(client.get("/api/v1/auth/me", timeout=5).raise_for_status().json())
+        owner = _nexus_id(identity, "user_id")
+        scopes = identity.get("scopes")
+        if (identity.get("authentication_method") != "personal_api_key"
+                or not isinstance(scopes, list) or "execute" not in scopes):
+            raise ValueError("invalid_nexus_identity")
+        day = datetime.fromtimestamp(window, UTC).date().isoformat()
+        session = _dict(client.post("/api/v1/sessions", timeout=5, json={
+            "user_id": owner, "title": f"Assistant 运维摘要 · {day} UTC",
+            "idempotency_key": f"assistant-operations:{day}",
+        }).raise_for_status().json())
+        if session.get("user_id") != owner or session.get("status") != "active" or session.get("project_id"):
+            raise ValueError("invalid_nexus_session")
+        return owner, _nexus_id(session, "session_id")
+
+    def _response(self, client, session, aggregate, window, attempt):
+        """Anchor each invocation to its own turn so Nexus finalizes failures and successes alike."""
+        owner, session_id = session
+        key = f"assistant-operations:{window}:{attempt}"
+        # Only this constant is stored as a conversation message. The current statistics go
+        # in additional input so following windows never inherit earlier metrics or answers.
+        prompt = "运维摘要"
+        turn = client.post(f"/api/v1/sessions/{session_id}/turns", timeout=5, json={
+            "user_id": owner, "content_text": prompt, "run_type": "operations_summary",
+            "idempotency_key": key,
+        }).raise_for_status()
+        body = _dict(turn.json())
+        run, message = _dict(body.get("run")), _dict(body.get("message"))
+        run_id = _nexus_id(run, "run_id")
+        # HTTP 200 is a replayed turn and must never authorize a new billable attempt.
+        if (turn.status_code != 201 or run.get("user_id") != owner or run.get("status") != "pending"
+                or run.get("run_type") != "operations_summary" or run.get("session_id") != session_id
+                or message.get("run_id") != run_id or message.get("session_id") != session_id
+                or message.get("role") != "user" or message.get("content_text") != prompt):
+            raise ValueError("invalid_nexus_turn")
+        payload = {
+            "run_id": run_id, "current_user_message_id": _nexus_id(message, "message_id"),
+            "model": self.model, "reasoning": {"enabled": True, "effort": self.reasoning_effort},
+            "input": aggregate, "append_input_to_context": True, "instructions": self.instruction,
+            "stream": False, "max_output_tokens": self.max_output_tokens, "timeout_seconds": 30,
+            # Unlike a turn key, a model request key is unique across all Nexus accounts.
+            "idempotency_key": f"assistant-operations:{run_id}",
+        }
+        if self.provider:
+            payload["provider"] = self.provider
+        response = client.post("/api/v1/responses", json=payload, timeout=34)
+        if response.status_code == 502:
+            # Other parse failures share the code. Only this exact Nexus diagnostic proves
+            # the provider returned neither text nor a tool call. Fail closed on any change.
+            try:
+                error = _dict(_dict(response.json()).get("error"))
+            except ValueError:
+                error = {}
+            if (error.get("type") == "response_parse_error"
+                    and error.get("message") == "Chat response contains no text or tool output."):
+                raise EmptySummary("upstream_empty_summary")
+        response.raise_for_status()
+        body = _dict(response.json())
+        if (body.get("status") != "completed" or body.get("finish_reason") != "stop"
+                or body.get("tool_calls") != [] or body.get("structured_output") is not None
+                or body.get("refusal") or body.get("error")):
+            raise ValueError("invalid_nexus_response")
+        return _completion_text(body, "output_text")
+
+
+def _summary_http_error(response: httpx.Response) -> str:
+    """Classify pool and provider rejections without saving remote messages or credentials."""
+    if response.status_code == 503:
+        try:
+            kind = _dict(_dict(response.json()).get("error")).get("type")
+        except ValueError:
+            return "upstream_http_failure"
+        if kind == "rate_limited":
+            return "upstream_rate_limited"
+        if kind in ("provider_not_configured", "provider_unavailable"):
+            return "upstream_model_unavailable"
+    return {
+        401: "upstream_auth_failed", 403: "upstream_auth_failed",
+        429: "upstream_rate_limited", 504: "upstream_timeout",
+    }.get(response.status_code, "upstream_http_failure")
 
 
 def summarize_next(db, summarize: Callable, now, *, seconds):
-    """Take at most one recent pending window; do not retry an in-doubt paid call."""
+    """Claim a window once, including its optional empty-output retry, and never replay it on restart."""
     row=db.execute("""SELECT start,aggregate FROM windows WHERE ai_state='not_requested'
                    AND end>? AND end<=? ORDER BY start DESC LIMIT 1""",(now-seconds*2,now)).fetchone()
     if not row:
@@ -532,11 +673,11 @@ def summarize_next(db, summarize: Callable, now, *, seconds):
     except httpx.HTTPStatusError as error:
         state='failed'
         text=None
-        status=error.response.status_code
-        code={401:'upstream_auth_failed',403:'upstream_auth_failed',429:'upstream_rate_limited'}.get(
-            status,'upstream_http_failure')
+        code=_summary_http_error(error.response)
     except httpx.HTTPError:
         state,text,code='unknown',None,'upstream_transport_unknown'
+    except EmptySummary:
+        state,text,code='failed',None,'upstream_empty_summary'
     except (ValueError,KeyError,TypeError):
         state,text,code='failed',None,'invalid_summary'
     else:
@@ -547,7 +688,7 @@ def summarize_next(db, summarize: Callable, now, *, seconds):
 
 
 def run(args):
-    """Keep a bounded log store in a volume separate from the Assistant business database."""
+    """Collect in a separate store and apply the configured output limit to each summary."""
     args.spool.mkdir(parents=True,exist_ok=True)
     args.store.mkdir(parents=True,exist_ok=True)
     database=args.store/'operations.sqlite3'
@@ -564,7 +705,10 @@ def run(args):
         with db:
             db.execute("UPDATE windows SET ai_state='unknown',ai_error='collector_restarted' WHERE ai_state='in_progress'")
         key_file = args.ai_key_file
-        summarizer = NexusSummarizer(args.nexus_url,key_file,args.ai_user_id,args.provider,args.model) if key_file else None
+        summarizer = NexusSummarizer(
+            args.nexus_url, key_file, args.ai_user_id, args.provider, args.model,
+            max_output_tokens=args.max_output_tokens, reasoning_effort=args.reasoning_effort,
+        ) if key_file else None
         with db:
             db.execute("INSERT OR IGNORE INTO collector_state VALUES ('started',?)",(datetime.now(UTC).timestamp(),))
         started=db.execute("SELECT value FROM collector_state WHERE key='started'").fetchone()[0]
@@ -592,15 +736,17 @@ def run(args):
 
 
 def main():
-    """Run collection without model calls until a dedicated summary credential is supplied."""
+    """Enable budgeted summaries only when a dedicated key file is supplied."""
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spool',type=Path,required=True)
     parser.add_argument('--store',type=Path,required=True)
     parser.add_argument('--nexus-url',default='http://127.0.0.1:8000')
     parser.add_argument('--ai-key-file',type=Path)
-    parser.add_argument('--ai-user-id')
-    parser.add_argument('--provider',default='opencode')
-    parser.add_argument('--model',default='glm-5.3-flash')
+    parser.add_argument('--ai-user-id', help='Legacy option. The dedicated Nexus key determines the owner.')
+    parser.add_argument('--max-output-tokens', type=int, default=700, help='Output budget per summary')
+    parser.add_argument('--reasoning-effort', choices=['low'], help='Use low-effort Responses on a dedicated operations account')
+    parser.add_argument('--provider', help='Only required for a fixed model outside the Nexus pool')
+    parser.add_argument('--model', default='auto', help='Use the Nexus pool (auto) or an explicit provider model')
     parser.add_argument('--window-seconds',type=int,default=900)
     parser.add_argument('--once',action='store_true')
     parser.add_argument('--healthcheck',action='store_true')
